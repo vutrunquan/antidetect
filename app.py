@@ -22,7 +22,10 @@ import requests
 
 from profile_manager import ProfileManager
 from browser_runner import parse_proxy
-from platform_utils import BASE_DIR, load_config, save_config, set_keep_awake
+from platform_utils import (
+    BASE_DIR, load_config, save_config, set_keep_awake,
+    WINDOW_GRID_PRESETS, compute_grid_window_rect, release_grid_slot
+)
 from ai_seo_helper import generate_seo_metadata, clean_filename_to_title
 import post_manager
 import video_remix_engine
@@ -61,13 +64,133 @@ class Api:
 
     # ================= PROFILE APIS =================
     def get_profiles(self):
+        self.profile_mgr.reload_if_changed()
         return self.profile_mgr.profiles
 
     def get_running_status(self):
         dead = [pid for pid, proc in self.running_processes.items() if proc.poll() is not None]
         for pid in dead:
             del self.running_processes[pid]
+            release_grid_slot(pid)
+        if dead:
+            self.profile_mgr.reload_if_changed()
         return {pid: True for pid in self.running_processes.keys()}
+
+    def set_window_grid_mode(self, mode):
+        norm = str(mode or "4x4").strip().lower()
+        if norm not in WINDOW_GRID_PRESETS:
+            norm = "4x4"
+        cfg = load_config()
+        cfg["window_grid_mode"] = norm
+        save_config(cfg)
+        rect = compute_grid_window_rect(0, grid_mode=norm)
+        preset = WINDOW_GRID_PRESETS[norm]
+        if rect:
+            msg = f"Đã chọn {preset['label']} (mỗi cửa sổ {rect['w']}×{rect['h']}px)"
+        else:
+            msg = f"Đã chọn {preset['label']}"
+        self.log(f"⊞ {msg}")
+        return {"ok": True, "mode": norm, "rect": rect, "msg": msg}
+
+    def update_profile_tiktok_id(self, profile_id, new_tiktok_id, new_nickname=""):
+        res = self.profile_mgr.update_profile_tiktok_id(profile_id, new_tiktok_id, new_nickname)
+        if res.get("ok"):
+            self.log(f"🆔 Cập nhật ID TikTok cho [{res.get('profile_name')}]: @{res.get('new_id')}")
+        return res
+
+    def sync_tiktok_ids(self, profile_ids=None):
+        """
+        Đồng bộ ID TikTok (@username) và tên hiển thị mới nhất từ phiên đăng nhập thực tế
+        của các profile (qua chính proxy của từng profile, không cần mở cửa sổ trình duyệt).
+        """
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from profile_manager import fetch_live_tiktok_identity
+
+        self.profile_mgr.reload_if_changed()
+        if profile_ids and isinstance(profile_ids, list) and len(profile_ids) > 0:
+            id_set = set(profile_ids)
+            targets = [dict(p) for p in self.profile_mgr.profiles if p["id"] in id_set]
+        else:
+            targets = [dict(p) for p in self.profile_mgr.profiles]
+
+        if not targets:
+            return {"ok": False, "msg": "Không có profile nào để đồng bộ.", "total": 0, "updated": 0}
+
+        self.log(f"🔄 Đang đồng bộ ID TikTok mới nhất cho {len(targets)} profile...")
+        fetched = {}
+
+        def _worker(p_copy):
+            return p_copy["id"], fetch_live_tiktok_identity(p_copy.get("path", ""), p_copy.get("proxy", ""), timeout=15)
+
+        max_workers = min(4, max(1, len(targets)))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_worker, p) for p in targets]
+            for fut in as_completed(futs):
+                try:
+                    pid, res = fut.result()
+                    fetched[pid] = res
+                except Exception as e:
+                    self.log(f"⚠️ Lỗi luồng đồng bộ ID: {e}")
+
+        updated = 0
+        unchanged = 0
+        not_logged_in = 0
+        failed = 0
+        details = []
+
+        for p_copy in targets:
+            pid = p_copy["id"]
+            pname = p_copy.get("name", pid)
+            live = fetched.get(pid) or {"ok": False, "status": "error", "msg": "Không có phản hồi"}
+            if not live.get("ok"):
+                st = live.get("status", "error")
+                if st in ("not_logged_in", "session_expired"):
+                    not_logged_in += 1
+                else:
+                    failed += 1
+                details.append({"id": pid, "name": pname, "ok": False, "status": st, "msg": live.get("msg", "")})
+                continue
+
+            upd = self.profile_mgr.update_profile_tiktok_id(pid, live["tiktok_id"], live.get("tiktok_nickname", ""))
+            if upd.get("ok"):
+                if upd.get("changed"):
+                    updated += 1
+                    self.log(
+                        f"✅ [{pname}] Đã cập nhật ID TikTok: {upd.get('old_id') or '—'} → @{upd.get('new_id')}"
+                        + (f" ({upd.get('tiktok_nickname')})" if upd.get("tiktok_nickname") else "")
+                    )
+                else:
+                    unchanged += 1
+                details.append({
+                    "id": pid,
+                    "name": pname,
+                    "ok": True,
+                    "changed": bool(upd.get("changed")),
+                    "old_id": upd.get("old_id", ""),
+                    "new_id": upd.get("new_id", ""),
+                    "nickname": upd.get("tiktok_nickname", ""),
+                })
+            else:
+                failed += 1
+                details.append({"id": pid, "name": pname, "ok": False, "status": "save_error", "msg": upd.get("msg", "")})
+
+        summary_msg = f"Đồng bộ xong {len(targets)} profile: cập nhật {updated}, giữ nguyên {unchanged}"
+        if not_logged_in:
+            summary_msg += f", chưa đăng nhập {not_logged_in}"
+        if failed:
+            summary_msg += f", lỗi kết nối {failed}"
+        self.log(f"🆔 {summary_msg}")
+
+        return {
+            "ok": True,
+            "total": len(targets),
+            "updated": updated,
+            "unchanged": unchanged,
+            "not_logged_in": not_logged_in,
+            "failed": failed,
+            "msg": summary_msg,
+            "details": details,
+        }
 
     def create_profile(self, data):
         return self.profile_mgr.create_profile(
@@ -90,7 +213,8 @@ class Api:
             auto_login=data.get("auto_login", False),
             auto_login_type=data.get("auto_login_type", "tiktok"),
             account_str=data.get("account_str", ""),
-            proxy_expiry_date=data.get("proxy_expiry_date", "")
+            proxy_expiry_date=data.get("proxy_expiry_date", ""),
+            tiktok_id=data.get("tiktok_id", "")
         )
 
     def update_profile_proxy_expiry(self, profile_id, expiry_date, apply_same_ip=False):
@@ -246,11 +370,13 @@ class Api:
             runner_path = os.path.join(BASE_DIR, "browser_runner.py")
             cmd = [sys.executable, runner_path]
 
+        grid_mode = (load_config().get("window_grid_mode") or "4x4").strip().lower()
         cmd.extend([
             "--profile-dir", profile_dir,
             "--os", p.get("os", "windows"),
             "--url", p.get("start_url", "https://browserleaks.com/ip"),
             "--screen", p.get("screen", "1920x1080"),
+            "--grid-mode", grid_mode,
         ])
         if p.get("proxy"):
             cmd.extend(["--proxy", p["proxy"]])
@@ -281,11 +407,12 @@ class Api:
 
         try:
             log_path = "/tmp/camoufox_browser.log" if sys.platform == "darwin" else os.path.join(BASE_DIR, "camoufox_browser.log")
-            log_file = open(log_path, "a", encoding="utf-8")
             env = os.environ.copy()
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
-            proc = subprocess.Popen(cmd, cwd=BASE_DIR, stdout=log_file, stderr=log_file, env=env)
+            env["MOZ_NO_REMOTE"] = "1"
+            with open(log_path, "a", encoding="utf-8") as log_file:
+                proc = subprocess.Popen(cmd, cwd=BASE_DIR, stdout=log_file, stderr=log_file, env=env)
             self.running_processes[profile_id] = proc
             return {"ok": True, "msg": "Đã khởi chạy trình duyệt Camoufox thành công"}
         except Exception as e:
@@ -311,6 +438,19 @@ class Api:
                 except Exception:
                     pass
             del self.running_processes[profile_id]
+            release_grid_slot(profile_id)
+            # Đồng bộ ID TikTok mới nhất sau khi đóng trình duyệt (chạy ngầm để không làm chậm UI)
+            def _post_stop_sync():
+                time.sleep(0.8)
+                try:
+                    res = self.profile_mgr.sync_profile_tiktok_id(profile_id)
+                    if res.get("ok") and res.get("changed"):
+                        self.log(f"🆔 [{res.get('profile_name')}] Tự cập nhật ID TikTok sau khi đóng: @{res.get('new_id')}")
+                        if self._window:
+                            self._window.evaluate_js("window.loadProfiles && window.loadProfiles()")
+                except Exception:
+                    pass
+            threading.Thread(target=_post_stop_sync, daemon=True).start()
         return {"ok": True}
 
     def check_proxy(self, proxy_str):
@@ -410,8 +550,10 @@ class Api:
         post_to_tiktok = data.get("post_to_tiktok", True)
         post_to_youtube = data.get("post_to_youtube", True)
         apply_4k = data.get("apply_4k_upscale", True)
+        crop_mode = data.get("crop_mode", "blur_9_16")
+        edit_mode = data.get("edit_mode", "ssma_standard")
 
-        self.log(f"🚀 [Bắt đầu]: Đăng video '{os.path.basename(video_path)}' qua Profile [{profile_data.get('name')}]...")
+        self.log(f"🚀 [Bắt đầu]: Đăng video '{os.path.basename(video_path)}' qua Profile [{profile_data.get('name')}] (Auto-Edit: {edit_mode})...")
 
         def _worker():
             try:
@@ -429,6 +571,8 @@ class Api:
                     post_to_tiktok=post_to_tiktok,
                     post_to_youtube=post_to_youtube,
                     apply_4k_upscale=apply_4k,
+                    crop_mode=crop_mode,
+                    edit_mode=edit_mode,
                     log_callback=self.log
                 )
                 self.log(f"🎉 Hoàn tất chu trình đăng bài! TikTok: {res.get('tiktok_status')} | YouTube: {res.get('youtube_status')}")
@@ -492,6 +636,30 @@ class Api:
         threading.Thread(target=_task, daemon=True).start()
         return {"ok": True, "msg": "Đang tiến hành mở Camoufox để xuất bản bản nháp..."}
 
+    def retry_failed_post(self, video_id):
+        """Đăng lại ngay đúng video bị FAILED từ Lịch sử bài đăng."""
+        rec = post_manager.get_video_record(video_id)
+        if not rec:
+            return {"ok": False, "msg": "Không tìm thấy video trong lịch sử"}
+
+        def _task():
+            self.log(f"🔁 Đang đăng lại đúng video lỗi: {rec.get('shorts_title')} ({video_id})...")
+            p_dir = rec.get("profile_dir", "")
+            p_id = os.path.basename(p_dir) if p_dir else ""
+            if p_id and p_id in self.running_processes:
+                self.log(f"⚠️ Profile [{rec.get('profile_name')}] đang mở thủ công. Tự động đóng để đăng lại...")
+                self.stop_profile(p_id)
+                time.sleep(1)
+            res = post_manager.retry_failed_video_record(video_id, log_callback=self.log)
+            if res.get("success"):
+                self.log(f"✅ Đã đăng lại thành công video: {rec.get('shorts_title')}!")
+            else:
+                self.log(f"❌ Đăng lại vẫn thất bại: {res.get('error')}")
+            self._refresh_kpi_and_history_ui()
+
+        threading.Thread(target=_task, daemon=True).start()
+        return {"ok": True, "msg": f"Đang đăng lại video: {rec.get('shorts_title', video_id)}..."}
+
     def open_warmup_browser(self, profile_id, target_url="https://www.tiktok.com/tiktokstudio/upload"):
         """Mở Camoufox để người dùng kiểm tra hoặc đăng nhập thủ công."""
         if profile_id in self.running_processes and self.running_processes[profile_id].poll() is None:
@@ -509,6 +677,11 @@ class Api:
             self.log(f"🔑 Mở Camoufox Warm-up cho Profile [{p.get('name')}]...")
             post_manager.open_profile_warmup(profile_dir, proxy, target_url=target_url, os_type=os_type)
             self.log(f"🔑 Đã đóng Camoufox Warm-up [{p.get('name')}].")
+            if self.profile_mgr.reload_if_changed() and self._window:
+                try:
+                    self._window.evaluate_js("window.loadProfiles && window.loadProfiles()")
+                except Exception:
+                    pass
 
         threading.Thread(target=_task, daemon=True).start()
         return {"ok": True, "msg": "Đã mở trình duyệt Camoufox để thao tác thủ công."}
@@ -536,12 +709,14 @@ class Api:
                 source_handle=data.get("source_handle", "").strip(),
                 daily_target=int(data.get("daily_target", 2)),
                 status=data.get("status", "ACTIVE"),
-                title_mode=data.get("title_mode", "ai_rewrite"),
+                title_mode=data.get("title_mode", "keep_original"),
                 order_mode=data.get("order_mode", "newest_first"),
                 crop_mode=data.get("crop_mode", "blur_9_16"),
-                series_name=data.get("series_name", "").strip()
+                series_name=data.get("series_name", "").strip(),
+                jitter_enabled=1 if data.get("jitter_enabled", 1) else 0,
+                edit_mode=data.get("edit_mode", "ssma_standard")
             )
-            self.log(f"➕ Đã thêm kênh TikTok Beta: {data.get('youtube_shorts_url')}")
+            self.log(f"➕ Đã thêm kênh TikTok Beta: {data.get('youtube_shorts_url')} (Auto-Edit: {data.get('edit_mode', 'ssma_standard')})")
             return {"ok": True}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
@@ -549,8 +724,26 @@ class Api:
     def get_crop_options(self):
         try:
             return video_remix_engine.get_crop_options()
-        except Exception as e:
+        except Exception:
             return {"blur_9_16": "Thêm nền mờ 9:16 (Chuẩn TikTok Shorts)", "crop_9_16": "Cắt trung tâm 9:16", "original": "Giữ nguyên tỷ lệ gốc"}
+
+    def get_auto_edit_options(self):
+        try:
+            return video_remix_engine.get_auto_edit_options()
+        except Exception:
+            return []
+
+    def toggle_channel_edit_mode(self, channel_id, new_mode):
+        try:
+            allowed = ("ssma_standard", "ssma_frame", "ssma_strong", "ssma_crop_tb", "light", "none")
+            norm = str(new_mode).strip().lower()
+            if norm not in allowed:
+                norm = "ssma_standard"
+            post_manager.update_channel_details(int(channel_id), {"edit_mode": norm})
+            self.log(f"🎬 Kênh #{channel_id} chuyển chế độ Auto-Edit sang: {norm}")
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "msg": str(e)}
 
     def get_golden_hours_presets(self):
         try:
@@ -629,6 +822,35 @@ class Api:
         except Exception as e:
             return {"ok": False, "msg": str(e)}
 
+    def update_channel_youtube_source(self, channel_id, new_youtube_input):
+        try:
+            raw = str(new_youtube_input or "").strip()
+            if not raw:
+                return {"ok": False, "msg": "Vui lòng nhập Link, @handle hoặc ID kênh YouTube mới!"}
+            shorts_url, handle = post_manager.parse_youtube_channel_input(raw)
+            shorts_url = str(shorts_url or "").strip()
+            handle = str(handle or "").strip()
+            if not shorts_url:
+                return {"ok": False, "msg": "Không nhận diện được kênh YouTube hợp lệ!"}
+            post_manager.update_channel_details(int(channel_id), {
+                "youtube_shorts_url": shorts_url,
+                "source_handle": handle,
+            })
+            self.log(f"🔄 Đã đổi kênh YouTube nguồn của kênh #{channel_id} sang: {handle} ({shorts_url})")
+            return {"ok": True, "source_handle": handle, "youtube_shorts_url": shorts_url}
+        except Exception as e:
+            return {"ok": False, "msg": str(e)}
+
+    def _refresh_kpi_and_history_ui(self):
+        if self._window:
+            try:
+                self._window.evaluate_js(
+                    "window.loadTrackedChannels && window.loadTrackedChannels();"
+                    "window.loadPostHistory && window.loadPostHistory();"
+                )
+            except Exception:
+                pass
+
     def run_channel_now(self, channel_id):
         def _task():
             self.log(f"🚀 Kích hoạt chạy ngay cho kênh #{channel_id}...")
@@ -645,6 +867,7 @@ class Api:
                 self.log(f"✅ Kênh #{channel_id} hoàn tất lượt đăng video!")
             else:
                 self.log(f"❌ Kênh #{channel_id} chạy thất bại: {res.get('error')}")
+            self._refresh_kpi_and_history_ui()
 
         threading.Thread(target=_task, daemon=True).start()
         return {"ok": True, "msg": "Đang xử lý quét và đăng video..."}
@@ -670,14 +893,47 @@ class Api:
                 self.log(f"✅ Video tùy chọn đã được xuất bản thành công lên TikTok cho kênh #{channel_id}!")
             else:
                 self.log(f"❌ Đăng video tùy chọn thất bại: {res.get('error')}")
+            self._refresh_kpi_and_history_ui()
 
         threading.Thread(target=_task, daemon=True).start()
         return {"ok": True, "msg": "Đang bắt đầu xử lý và đăng video chỉ định..."}
 
-    def execute_compensation(self, mode="bu1"):
-        post_manager.execute_compensation(mode=mode, log_callback=self.log)
-        self.log(f"⚡️ Đã kích hoạt tiến trình đăng bù (Chế độ: {mode})!")
-        return {"ok": True, "msg": f"Đã bắt đầu đăng bù ({mode})"}
+    def _stop_manual_profile_for_channel(self, channel_id):
+        ch = post_manager.get_channel_by_id(int(channel_id))
+        if ch:
+            p_dir = ch.get("profile_dir", "")
+            p_id = os.path.basename(p_dir) if p_dir else ""
+            if p_id and p_id in self.running_processes:
+                self.log(f"⚠️ Profile [{ch.get('profile_name')}] đang mở thủ công. Tự động đóng để nhường quyền cho bot đăng bài...")
+                self.stop_profile(p_id)
+                time.sleep(1)
+
+    def execute_compensation(self, mode="bu1", channel_id=None):
+        summary = post_manager.get_all_channels_kpi_summary()
+        incomplete = summary.get("incomplete", [])
+        if channel_id is not None:
+            incomplete = [c for c in incomplete if int(c["id"]) == int(channel_id)]
+        if not incomplete:
+            msg = "✅ Đã đạt đủ chỉ tiêu hôm nay, không cần đăng bù!"
+            self.log(msg)
+            return {"ok": True, "msg": msg, "needed": 0}
+
+        post_manager.execute_compensation(
+            mode=mode,
+            log_callback=self.log,
+            channel_id=int(channel_id) if channel_id is not None else None,
+            on_post_complete=self._refresh_kpi_and_history_ui,
+            before_channel_post=self._stop_manual_profile_for_channel,
+        )
+        if channel_id is not None:
+            ch = incomplete[0]
+            missing = int(ch.get("missing", 1) or 1)
+            msg = f"🚀 Đang đăng bù đủ {missing} video còn thiếu cho kênh {ch.get('source_handle')}..."
+        else:
+            label = "1 video / kênh thiếu" if mode == "bu1" else f"đủ {summary.get('total_missing', 0)} video còn thiếu"
+            msg = f"⚡ Đã kích hoạt đăng bù ({label})!"
+        self.log(msg)
+        return {"ok": True, "msg": msg, "needed": len(incomplete)}
 
     def trigger_kpi_report(self):
         def _task():
@@ -705,6 +961,106 @@ class Api:
         threading.Thread(target=_task, daemon=True).start()
         return {"ok": True, "msg": "Đang gửi báo cáo kiểm định về Telegram..."}
 
+    def trigger_daily_overview_report(self, target_date=None):
+        """Gửi Báo cáo Tổng thể công việc trong ngày qua Bot Telegram #2."""
+        def _task():
+            self.log("📊 [Bot #2] Đang tổng hợp Báo cáo Tổng thể công việc trong ngày...")
+            try:
+                from analytics_telegram_bot import send_daily_overview_report
+                res = send_daily_overview_report(target_date=target_date)
+                if res.get("ok"):
+                    self.log(f"✅ [Bot #2] {res.get('msg')}")
+                else:
+                    self.log(f"❌ [Bot #2] {res.get('msg')}")
+            except Exception as e:
+                self.log(f"❌ [Bot #2] Lỗi gửi báo cáo tổng thể ngày: {e}")
+
+        threading.Thread(target=_task, daemon=True).start()
+        return {"ok": True, "msg": "Đang tổng hợp & gửi Báo cáo Tổng thể ngày tới Bot Telegram #2..."}
+
+    def trigger_channel_stats_report(self, channel_id=None):
+        """Gửi Thống kê số liệu từng kênh & 5 video gần nhất qua Bot Telegram #2."""
+        def _task():
+            self.log("📈 [Bot #2] Đang quét số liệu trực tiếp các kênh & 5 video gần nhất...")
+            try:
+                from analytics_telegram_bot import send_channel_stats_report
+                cid = int(channel_id) if channel_id is not None else None
+                res = send_channel_stats_report(channel_id=cid)
+                if res.get("ok"):
+                    self.log(f"✅ [Bot #2] {res.get('msg')}")
+                else:
+                    self.log(f"❌ [Bot #2] {res.get('msg')}")
+            except Exception as e:
+                self.log(f"❌ [Bot #2] Lỗi gửi thống kê kênh: {e}")
+
+        threading.Thread(target=_task, daemon=True).start()
+        return {"ok": True, "msg": "Đang quét số liệu kênh & 5 video gần nhất gửi tới Bot Telegram #2..."}
+
+    def test_report_telegram_connection(self):
+        try:
+            from analytics_telegram_bot import test_report_bot_connection, start_analytics_bot_polling_thread
+            res = test_report_bot_connection()
+            if res.get("ok"):
+                start_analytics_bot_polling_thread()
+                self.log(f"✅ [Bot #2] {res.get('msg')}")
+            else:
+                self.log(f"❌ [Bot #2] {res.get('msg')}")
+            return res
+        except Exception as e:
+            self.log(f"❌ [Bot #2] Lỗi kiểm tra kết nối: {e}")
+            return {"ok": False, "msg": str(e)}
+
+    def get_analytics_dashboard(self, target_date=None, fetch_live=False):
+        """Trả về toàn bộ số liệu Báo cáo Tổng thể ngày & Thống kê Kênh / 5 video gần nhất cho giao diện tool."""
+        try:
+            from analytics_telegram_bot import get_analytics_dashboard_payload
+            if fetch_live:
+                self.log("📈 [Thống Kê] Đang quét song song số liệu trực tiếp từ TikTok cho các kênh & 5 video gần nhất...")
+            data = get_analytics_dashboard_payload(
+                target_date=(target_date or None),
+                fetch_live=bool(fetch_live),
+            )
+            if fetch_live:
+                s = data.get("summary") or {}
+                self.log(
+                    f"✅ [Thống Kê] Quét live hoàn tất: {s.get('live_scanned_count', 0)}/{s.get('total_channels', 0)} kênh · "
+                    f"{s.get('total_followers', 0):,} Followers · {s.get('total_likes', 0):,} Tim"
+                )
+            return data
+        except Exception as e:
+            self.log(f"❌ [Thống Kê] Lỗi tải số liệu: {e}")
+            return {"ok": False, "msg": str(e)}
+
+    def refresh_single_channel_analytics(self, channel_id):
+        """Quét lại số liệu trực tiếp TikTok cho đúng 1 kênh & 5 video gần nhất trên giao diện tool."""
+        try:
+            from analytics_telegram_bot import collect_channel_analytics
+            cid = int(channel_id)
+            items = collect_channel_analytics(channel_id=cid, fetch_live=True, max_videos=5)
+            if not items:
+                return {"ok": False, "msg": "Không tìm thấy kênh cần quét!"}
+            ch = items[0]
+            self.log(
+                f"🔄 [Thống Kê] Đã quét live @{ch.get('tiktok_handle') or ch.get('profile_name')}: "
+                f"{ch.get('followers', 0):,} Followers · TB {ch.get('avg_views_recent', 0):,} view/clip"
+            )
+            return {"ok": True, "channel": ch}
+        except Exception as e:
+            self.log(f"❌ [Thống Kê] Lỗi quét kênh #{channel_id}: {e}")
+            return {"ok": False, "msg": str(e)}
+
+    def open_external_url(self, url):
+        """Mở liên kết TikTok/YouTube an toàn bằng trình duyệt mặc định của hệ thống."""
+        try:
+            clean = str(url or "").strip()
+            if not (clean.startswith("https://") or clean.startswith("http://")):
+                return {"ok": False, "msg": "URL không hợp lệ"}
+            import webbrowser
+            webbrowser.open(clean)
+            return {"ok": True}
+        except Exception as e:
+            return {"ok": False, "msg": str(e)}
+
     def delete_channel_track(self, channel_id):
         try:
             post_manager.delete_tracked_channel(int(channel_id))
@@ -718,7 +1074,7 @@ class Api:
 
     def toggle_auto_scanner(self, enable):
         if enable:
-            post_manager.start_auto_scanner(log_callback=self.log)
+            post_manager.start_auto_scanner(log_callback=self.log, on_post_complete=self._refresh_kpi_and_history_ui)
             try:
                 from telegram_controller import start_telegram_polling_thread
                 start_telegram_polling_thread()
@@ -732,12 +1088,53 @@ class Api:
 
     # ================= SETTINGS & SYSTEM APIS =================
     def get_system_settings(self):
-        return load_config()
+        cfg = dict(load_config())
+        if "auto_delete_downloads" not in cfg:
+            cfg["auto_delete_downloads"] = True
+        if "window_grid_mode" not in cfg:
+            cfg["window_grid_mode"] = "4x4"
+        try:
+            cfg["max_concurrent_auto_posts"] = max(1, min(8, int(cfg.get("max_concurrent_auto_posts", 2))))
+        except Exception:
+            cfg["max_concurrent_auto_posts"] = 2
+        cfg["downloads_stats"] = post_manager.get_downloads_folder_stats()
+        return cfg
+
+    def clear_downloads_folder(self):
+        try:
+            res = post_manager.clear_downloads_folder(log_callback=self.log)
+            msg = (
+                f"Đã dọn sạch {res['deleted_count']} file trong downloads/ (giải phóng {res['freed_mb']} MB)!"
+                if res["deleted_count"] > 0
+                else "Thư mục downloads/ đã trống sẵn!"
+            )
+            self.log(f"🧹 {msg}")
+            res["msg"] = msg
+            return res
+        except Exception as e:
+            return {"ok": False, "msg": str(e)}
 
     def save_system_settings(self, cfg):
         try:
-            save_config(cfg)
-            self.log("💾 Đã lưu cấu hình hệ thống thành công.")
+            clean_cfg = dict(cfg or {})
+            clean_cfg.pop("downloads_stats", None)
+            try:
+                clean_cfg["max_concurrent_auto_posts"] = max(1, min(8, int(clean_cfg.get("max_concurrent_auto_posts", 2))))
+            except Exception:
+                clean_cfg["max_concurrent_auto_posts"] = 2
+            save_config(clean_cfg)
+            try:
+                post_manager.notify_auto_post_concurrency_changed()
+            except Exception:
+                pass
+            self.log(f"💾 Đã lưu cấu hình hệ thống thành công (Tối đa {clean_cfg['max_concurrent_auto_posts']} luồng profile đăng tự động cùng lúc).")
+            # Tự kích hoạt polling Bot #2 ngay nếu người dùng vừa nhập Token Bot #2
+            if (clean_cfg.get("report_telegram_bot_token") or "").strip():
+                try:
+                    from analytics_telegram_bot import start_analytics_bot_polling_thread
+                    start_analytics_bot_polling_thread()
+                except Exception:
+                    pass
             return {"ok": True}
         except Exception as e:
             return {"ok": False, "msg": str(e)}
@@ -816,10 +1213,15 @@ def main():
     try:
         cleanup_previous_instances()
         api = Api()
-        # Tự động khởi động Telegram bot polling nếu có cấu hình
+        # Tự động khởi động Telegram bot polling (Bot #1 vận hành + Bot #2 báo cáo/thống kê)
         try:
             from telegram_controller import start_telegram_polling_thread
             start_telegram_polling_thread()
+        except Exception:
+            pass
+        try:
+            from analytics_telegram_bot import start_analytics_bot_polling_thread
+            start_analytics_bot_polling_thread()
         except Exception:
             pass
         resource_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))

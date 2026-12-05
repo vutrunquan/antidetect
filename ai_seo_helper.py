@@ -211,10 +211,12 @@ def _build_fallback_seo(clean_topic: str, region_code: str) -> dict:
             "#reels", "#explore", "#trend", "#shortsvideo", "#daily"
         ]
 
-    # Thêm tag riêng của topic nếu có
-    topic_tag = re.sub(r"[^a-zA-Z0-9]", "", clean_topic.lower())
-    if topic_tag and f"#{topic_tag}" not in fallback_tags:
-        fallback_tags.insert(1, f"#{topic_tag}")
+    # Chỉ thêm tag riêng của topic nếu ngắn gọn và là ký tự ASCII hợp lệ (tránh ghép nát tiếng Việt mất dấu)
+    ascii_words = re.findall(r"[a-zA-Z0-9]+", re.sub(r"#\S+", "", clean_topic))
+    if ascii_words and len(ascii_words) <= 3:
+        topic_tag = "".join(ascii_words).lower()
+        if 3 <= len(topic_tag) <= 20 and f"#{topic_tag}" not in fallback_tags:
+            fallback_tags.insert(1, f"#{topic_tag}")
 
     return {
         "title": fallback_title[:90],
@@ -226,9 +228,46 @@ def _build_fallback_seo(clean_topic: str, region_code: str) -> dict:
 class HashtagsOnlySchema(BaseModel):
     hashtags: list[str] = Field(description="10-12 hashtag viết thường có dấu '#', 70% ngôn ngữ vùng mục tiêu và 30% tiếng Anh.")
 
+def extract_hashtags_from_text(text: str) -> list[str]:
+    """Trích xuất tất cả #hashtag hợp lệ (hỗ trợ đầy đủ Unicode/tiếng Việt) từ tiêu đề hoặc mô tả."""
+    if not text:
+        return []
+    found = re.findall(r"#[^\s#.,!?;:()\[\]{}\"'/\\]+", text)
+    result = []
+    seen = set()
+    for tag in found:
+        low = tag.lower()
+        if low not in seen:
+            seen.add(low)
+            result.append(tag)
+    return result
+
+def normalize_youtube_tags(raw_tags: list[str] | None, existing_text: str = "", limit: int = 8) -> list[str]:
+    """Chuyển đổi mảng `tags` gốc của YouTube (từ yt-dlp) sang danh sách #hashtag sạch, không trùng lặp."""
+    if not raw_tags or not isinstance(raw_tags, list):
+        return []
+    existing_lower = {t.lower() for t in extract_hashtags_from_text(existing_text)}
+    result = []
+    seen = set()
+    for raw in raw_tags:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        # Bỏ ký tự đặc biệt/khoảng trắng để tạo hashtag liền mạch, giữ chữ có dấu Unicode
+        cleaned = re.sub(r"[^\w]+", "", s, flags=re.UNICODE).lower()
+        if not cleaned or len(cleaned) < 2 or len(cleaned) > 30:
+            continue
+        tag = f"#{cleaned}"
+        if tag not in existing_lower and tag not in seen:
+            seen.add(tag)
+            result.append(tag)
+        if len(result) >= limit:
+            break
+    return result
+
 def _dedup_hashtags(raw_tags: list[str], existing_text: str = "") -> list[str]:
-    """Chuẩn hóa định dạng #tag, loại bỏ trùng lặp và bỏ các tag đã có sẵn trong tiêu đề."""
-    existing = set(re.findall(r"#[\w]+", existing_text.lower()))
+    """Chuẩn hóa định dạng #tag, loại bỏ trùng lặp và bỏ các tag đã có sẵn trong tiêu đề/mô tả."""
+    existing = {t.lower() for t in extract_hashtags_from_text(existing_text)}
     result = []
     for t in raw_tags:
         tag = t.strip().lower()
@@ -285,14 +324,21 @@ def build_caption_metadata(
     original_title: str,
     target_region: str = "VN",
     niche_hint: str = "",
-    title_mode: str = "ai_rewrite",
+    title_mode: str = "keep_original",
     original_description: str = "",
     existing_hashtags: str | list[str] = "",
     fallback_topic: str = "",
+    youtube_tags: list[str] | None = None,
 ) -> dict:
     """
     Tạo metadata đăng bài theo chế độ kênh:
-    - 'keep_original': Giữ tiêu đề & mô tả gốc; nếu tiêu đề hoặc mô tả gốc bị trống sẽ tự động gọi AI viết bù phần còn thiếu.
+    - 'keep_original':
+      + Giữ nguyên tiêu đề gốc từ YouTube (chỉ gọi AI nếu tiêu đề gốc trống).
+      + Giữ nguyên mô tả gốc nếu có (KHÔNG tự bịa thêm mô tả dài dòng khi YouTube Shorts không có mô tả).
+      + Giữ nguyên hashtag gốc từ YouTube:
+        1) Nếu tiêu đề hoặc mô tả gốc đã có sẵn #hashtag -> giữ nguyên, KHÔNG nhồi thêm hashtag AI.
+        2) Nếu chưa có #hashtag trong tiêu đề/mô tả nhưng YouTube có mảng `tags` -> lấy từ `youtube_tags`.
+        3) Chỉ gọi AI/fallback sinh hashtag khi YouTube hoàn toàn không có hashtag lẫn tags nào.
     - 'ai_rewrite': AI viết lại hoàn toàn tiêu đề giật tít, mô tả SEO và hashtag bản địa.
     """
     clean_title = (original_title or "").strip().replace("\n", " ")
@@ -305,37 +351,52 @@ def build_caption_metadata(
     else:
         manual_tags = _dedup_hashtags((existing_hashtags or "").split())
 
-    mode = (title_mode or "ai_rewrite").strip().lower()
+    mode = (title_mode or "keep_original").strip().lower()
     if mode == "keep_original":
-        # Trường hợp 1: Có đủ cả tiêu đề gốc và mô tả gốc -> giữ nguyên hoàn toàn
-        if has_title and has_desc:
-            tags = manual_tags or generate_localized_hashtags(
-                f"{clean_title} {clean_desc}",
+        # 1. Xử lý tiêu đề & mô tả: giữ nguyên gốc từ YouTube, chỉ gọi AI khi tiêu đề gốc thật sự trống
+        if has_title:
+            final_title = clean_title
+            final_desc = clean_desc if has_desc else ""
+            ai_hook = ""
+            ai_fallback_tags = []
+        else:
+            ai_topic = clean_desc if has_desc else (fallback_topic or niche_hint or "Shorts Video")
+            ai_meta = generate_seo_metadata(
+                topic_or_filename=ai_topic,
                 target_region=target_region,
                 niche_hint=niche_hint,
             )
-            tags = _dedup_hashtags(tags, f"{clean_title} {clean_desc}")
-            return {
-                "title": clean_title,
-                "hook_caption": "",
-                "description": clean_desc,
-                "hashtags": tags,
-            }
+            final_title = ai_meta.get("title", "Shorts Video")
+            final_desc = clean_desc if has_desc else ai_meta.get("description", "")
+            ai_hook = ai_meta.get("hook_caption", "")
+            ai_fallback_tags = ai_meta.get("hashtags", [])
 
-        # Trường hợp 2: Thiếu tiêu đề gốc hoặc thiếu mô tả gốc -> tự động dùng AI viết bù phần thiếu
-        ai_topic = clean_title if has_title else (clean_desc if has_desc else (fallback_topic or niche_hint or "Shorts Video"))
-        ai_meta = generate_seo_metadata(
-            topic_or_filename=ai_topic,
-            target_region=target_region,
-            niche_hint=niche_hint,
-        )
-        final_title = clean_title if has_title else ai_meta.get("title", "Shorts Video")
-        final_desc = clean_desc if has_desc else ai_meta.get("description", "")
-        raw_tags = manual_tags if manual_tags else ai_meta.get("hashtags", [])
-        final_tags = _dedup_hashtags(raw_tags, f"{final_title} {final_desc}")
+        # 2. Xử lý hashtag: ưu tiên lấy nguyên từ YouTube nếu có
+        combined_original = f"{final_title} {final_desc}".strip()
+        embedded_hashtags = extract_hashtags_from_text(combined_original)
+
+        if manual_tags:
+            final_tags = _dedup_hashtags(manual_tags, combined_original)
+        elif embedded_hashtags:
+            # Video YouTube đã có sẵn #hashtag trong tiêu đề hoặc mô tả -> giữ nguyên, không nhồi thêm
+            final_tags = []
+        else:
+            # Thử lấy từ mảng `tags` của YouTube (yt-dlp) nếu có
+            yt_converted = normalize_youtube_tags(youtube_tags, combined_original, limit=8)
+            if yt_converted:
+                final_tags = yt_converted
+            else:
+                # Chỉ gọi AI/fallback sinh hashtag khi YouTube hoàn toàn không có hashtag/tags
+                raw_tags = ai_fallback_tags or generate_localized_hashtags(
+                    combined_original,
+                    target_region=target_region,
+                    niche_hint=niche_hint,
+                )
+                final_tags = _dedup_hashtags(raw_tags, combined_original)
+
         return {
             "title": final_title,
-            "hook_caption": "" if has_title else ai_meta.get("hook_caption", ""),
+            "hook_caption": ai_hook,
             "description": final_desc,
             "hashtags": final_tags,
         }

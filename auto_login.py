@@ -1,18 +1,33 @@
-import sys
-import os
-
-# Đảm bảo UTF-8 cho stdout/stderr trên Windows
-if sys.stdout is not None:
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-if sys.stderr is not None:
-    try:
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
+import sys
+
+import os
+
+
+
+# Đảm bảo UTF-8 cho stdout/stderr trên Windows
+
+if sys.stdout is not None:
+
+    try:
+
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+    except Exception:
+
+        pass
+
+if sys.stderr is not None:
+
+    try:
+
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+    except Exception:
+
+        pass
+
+
+
 import time
 import re
 import html
@@ -825,7 +840,7 @@ def auto_login_tiktok(page, creds: dict, target_url: str = "https://www.tiktok.c
     """
     Quy trình tự động đăng nhập TikTok hoàn chỉnh:
     1. Kiểm tra cookie / session đã có sẵn chưa
-    2. Điền username & password
+    2. Luôn điền địa chỉ Hotmail/Email vào ô Username/Email & điền mật khẩu
     3. Nhấn đăng nhập
     4. Hỗ trợ cả 2FA Authenticator App (TOTP) và Email OTP qua Smail1s API
     5. Điền mã 6 số và nhấn nút xác nhận để hoàn tất đăng nhập
@@ -838,16 +853,17 @@ def auto_login_tiktok(page, creds: dict, target_url: str = "https://www.tiktok.c
     refresh_token = creds.get("refresh_token", "").strip()
     client_id = creds.get("client_id", "").strip()
 
-    if not username and not email:
-        logger("[!] Không có username hoặc email để đăng nhập TikTok!")
+    # Luôn dùng Hotmail/Email làm tên đăng nhập nhập vào ô username của TikTok
+    login_id = email if email else (username if "@" in username else "")
+    if not login_id:
+        logger("[!] Không tìm thấy địa chỉ Hotmail/Email trong chuỗi tài khoản để điền vào ô đăng nhập TikTok!")
         return False
     if not password:
         logger("[!] Không có mật khẩu để đăng nhập TikTok!")
         return False
 
-    login_id = username if username else email
     auth_mode_lbl = "2FA + Email Smail1s" if (two_fa and email) else ("2FA TOTP" if two_fa else "Email Smail1s")
-    logger(f"[*] Khởi động quá trình tự động đăng nhập TikTok cho: {login_id} (Xác minh: {auth_mode_lbl})")
+    logger(f"[*] Khởi động quá trình tự động đăng nhập TikTok bằng Hotmail: {login_id} (Xác minh: {auth_mode_lbl})")
 
     try:
         # 1. Kiểm tra xem đã có phiên đăng nhập cũ chưa
@@ -888,9 +904,9 @@ def auto_login_tiktok(page, creds: dict, target_url: str = "https://www.tiktok.c
         page.goto(login_url, timeout=45000, wait_until="domcontentloaded")
         page.wait_for_timeout(2500)
 
-        # 3. Tìm và nhập ô Username / Email
+        # 3. Tìm và nhập ô Username / Email (luôn điền bằng Hotmail/Email)
         user_input = None
-        for sel in ['input[name="username"]', 'input[placeholder*="Email"]', 'input[placeholder*="username"]', 'input[type="text"]']:
+        for sel in ['input[name="username"]', 'input[placeholder*="Email" i]', 'input[placeholder*="mail" i]', 'input[placeholder*="username" i]', 'input[type="text"]']:
             try:
                 el = page.wait_for_selector(sel, timeout=5000)
                 if el and el.is_visible():
@@ -903,7 +919,7 @@ def auto_login_tiktok(page, creds: dict, target_url: str = "https://www.tiktok.c
             logger("[!] Không tìm thấy ô nhập Username/Email trên trang đăng nhập.")
             return False
 
-        logger(f"[*] Điền tài khoản: {login_id}")
+        logger(f"[*] Điền Hotmail vào ô Username/Email: {login_id}")
         user_input.click()
         page.wait_for_timeout(300)
         user_input.fill("")

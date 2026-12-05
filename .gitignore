@@ -68,4 +68,6 @@ dist/
 # User Configuration with secrets
 config.json
 Camoufox_Antidetect_Windows/config.json
+profiles.json.lock
+Camoufox_Antidetect_Windows/profiles.json.lock
 Day_Code_Len_Github.bat

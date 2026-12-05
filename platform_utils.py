@@ -49,8 +49,9 @@ def get_binary_path(bin_name: str) -> str:
 FFMPEG_BIN = get_binary_path("ffmpeg")
 FFPROBE_BIN = get_binary_path("ffprobe")
 
-# Phím tắt chọn tất cả văn bản theo hệ điều hành
+# Phím tắt chọn tất cả và dán văn bản theo hệ điều hành
 SELECT_ALL_SHORTCUT = "Meta+a" if IS_MAC else "Control+a"
+PASTE_SHORTCUT = "Meta+v" if IS_MAC else "Control+v"
 
 def get_subprocess_kwargs() -> dict:
     """Chặn cửa sổ CMD đen nhấp nháy khi gọi FFmpeg/FFprobe trên Windows."""
@@ -134,8 +135,14 @@ def load_config() -> dict:
     default_cfg = {
         "telegram_bot_token": "",
         "telegram_chat_id": "",
+        "report_telegram_bot_token": "",
+        "report_telegram_chat_id": "",
+        "report_daily_time": "22:30",
+        "report_auto_daily_enabled": True,
         "gemini_api_key": "",
-        "scan_interval_seconds": 600
+        "scan_interval_seconds": 600,
+        "window_grid_mode": "4x4",
+        "max_concurrent_auto_posts": 2,
     }
     if os.path.exists(CONFIG_PATH):
         try:
@@ -148,4 +155,256 @@ def load_config() -> dict:
 def save_config(cfg: dict):
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=4, ensure_ascii=False)
+
+
+# ================= MULTI-WINDOW GRID TILING (10-16 PROFILES) =================
+WINDOW_GRID_PRESETS = {
+    "4x4": {"cols": 4, "rows": 4, "label": "Lưới 4×4 (16 cửa sổ)"},
+    "4x3": {"cols": 4, "rows": 3, "label": "Lưới 4×3 (12 cửa sổ)"},
+    "5x3": {"cols": 5, "rows": 3, "label": "Lưới 5×3 (15 cửa sổ)"},
+    "5x2": {"cols": 5, "rows": 2, "label": "Lưới 5×2 (10 cửa sổ)"},
+    "3x2": {"cols": 3, "rows": 2, "label": "Lưới 3×2 (6 cửa sổ)"},
+    "off": {"cols": 0, "rows": 0, "label": "Tự do (Không chia lưới)"},
+}
+
+
+def get_primary_screen_workarea() -> tuple[int, int, int, int]:
+    """
+    Tự động đo vùng làm việc khả dụng (x, y, width, height) trên màn hình chính
+    (đã trừ thanh menu macOS / taskbar Windows) để chia lưới cửa sổ không bị tràn màn hình.
+    """
+    mon_x, mon_y, mon_w, mon_h = 0, 0, 1920, 1080
+    try:
+        import screeninfo
+        monitors = screeninfo.get_monitors()
+        if monitors:
+            primary = next((m for m in monitors if getattr(m, "is_primary", False)), monitors[0])
+            mon_x = int(getattr(primary, "x", 0) or 0)
+            mon_y = int(getattr(primary, "y", 0) or 0)
+            mon_w = int(getattr(primary, "width", 1920) or 1920)
+            mon_h = int(getattr(primary, "height", 1080) or 1080)
+    except Exception:
+        pass
+
+    top_pad = 28 if IS_MAC else 0
+    bottom_pad = 48
+    work_x = mon_x
+    work_y = mon_y + top_pad
+    work_w = max(800, mon_w)
+    work_h = max(600, mon_h - top_pad - bottom_pad)
+    return work_x, work_y, work_w, work_h
+
+
+def compute_grid_window_rect(slot_index: int, grid_mode: str | None = None) -> dict | None:
+    """
+    Tính tọa độ & kích thước chính xác (x, y, w, h) cho cửa sổ thứ `slot_index` theo chế độ lưới.
+    Tự động tính tới chiều rộng tối thiểu 500px của Firefox/Camoufox để không cửa sổ nào tràn mép phải.
+    """
+    mode = (grid_mode or load_config().get("window_grid_mode") or "4x4").strip().lower()
+    preset = WINDOW_GRID_PRESETS.get(mode)
+    if not preset or mode == "off" or preset["cols"] <= 0 or preset["rows"] <= 0:
+        return None
+
+    cols = preset["cols"]
+    rows = preset["rows"]
+    capacity = cols * rows
+    slot = int(slot_index) % capacity
+    col = slot % cols
+    row = slot // cols
+
+    work_x, work_y, work_w, work_h = get_primary_screen_workarea()
+
+    raw_cell_w = work_w // cols
+    # Firefox/Camoufox trên macOS & Windows có min-width thực tế ~500px
+    eff_w = min(work_w, max(500, raw_cell_w))
+    eff_h = max(220, work_h // rows)
+
+    if cols > 1:
+        max_x_span = max(0, work_w - eff_w)
+        x = work_x + int(round(col * max_x_span / (cols - 1)))
+    else:
+        x = work_x
+
+    if rows > 1:
+        max_y_span = max(0, work_h - eff_h)
+        y = work_y + int(round(row * max_y_span / (rows - 1)))
+    else:
+        y = work_y
+
+    return {
+        "mode": mode,
+        "label": preset["label"],
+        "cols": cols,
+        "rows": rows,
+        "capacity": capacity,
+        "slot": slot,
+        "x": x,
+        "y": y,
+        "w": eff_w,
+        "h": eff_h,
+    }
+
+
+def _grid_slots_file() -> str:
+    import tempfile
+    return os.path.join(tempfile.gettempdir(), "camoufox_grid_slots.json")
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if not pid or int(pid) <= 0:
+        return False
+    try:
+        import psutil
+        return psutil.pid_exists(int(pid))
+    except Exception:
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except Exception:
+            return False
+
+
+def allocate_grid_slot(profile_key: str, grid_mode: str | None = None, owner_pid: int | None = None) -> dict | None:
+    """
+    Cấp phát 1 ô lưới trống (0 .. cols*rows-1) an toàn liên tiến trình cho profile.
+    Tự động thu hồi các ô của tiến trình đã tắt để luôn xếp gọn từ góc trên-trái.
+    """
+    mode = (grid_mode or load_config().get("window_grid_mode") or "4x4").strip().lower()
+    preset = WINDOW_GRID_PRESETS.get(mode)
+    if not preset or mode == "off" or preset["cols"] <= 0 or preset["rows"] <= 0:
+        return None
+
+    capacity = preset["cols"] * preset["rows"]
+    slots_path = _grid_slots_file()
+    lock_path = slots_path + ".lock"
+    pid_val = int(owner_pid or os.getpid())
+    key_str = str(profile_key or f"pid_{pid_val}")
+
+    lf = None
+    try:
+        lf = open(lock_path, "a+", encoding="utf-8")
+        if not IS_WIN:
+            import fcntl
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        else:
+            import msvcrt
+            lf.seek(0)
+            try:
+                msvcrt.locking(lf.fileno(), msvcrt.LK_LOCK, 1)
+            except Exception:
+                pass
+
+        state = {}
+        if os.path.exists(slots_path):
+            try:
+                with open(slots_path, "r", encoding="utf-8") as f:
+                    state = json.load(f)
+            except Exception:
+                state = {}
+
+        # Dọn các slot mà tiến trình giữ đã thoát (hoặc giữ quá 12 giờ)
+        import time as _t
+        now_ts = _t.time()
+        alive_state = {}
+        existing_slot = None
+        for s_idx_str, info in state.items():
+            try:
+                s_idx = int(s_idx_str)
+            except Exception:
+                continue
+            if not isinstance(info, dict):
+                continue
+            info_pid = int(info.get("pid") or 0)
+            info_ts = float(info.get("ts") or 0)
+            if (now_ts - info_ts) > 43200:
+                continue
+            if info_pid and not _pid_is_alive(info_pid):
+                continue
+            if info.get("profile_key") == key_str and 0 <= s_idx < capacity:
+                existing_slot = s_idx
+            alive_state[str(s_idx)] = info
+
+        if existing_slot is not None:
+            chosen = existing_slot
+        else:
+            used = {int(k) for k in alive_state.keys()}
+            free_slots = [i for i in range(capacity) if i not in used]
+            if free_slots:
+                chosen = free_slots[0]
+            else:
+                # Đã kín hết ô -> quay vòng theo thứ tự cũ nhất
+                chosen = len(alive_state) % capacity
+
+        alive_state[str(chosen)] = {
+            "profile_key": key_str,
+            "pid": pid_val,
+            "ts": now_ts,
+        }
+        with open(slots_path, "w", encoding="utf-8") as f:
+            json.dump(alive_state, f, ensure_ascii=False)
+
+        return compute_grid_window_rect(chosen, grid_mode=mode)
+    except Exception:
+        return compute_grid_window_rect(0, grid_mode=mode)
+    finally:
+        if lf is not None:
+            try:
+                if not IS_WIN:
+                    import fcntl
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                else:
+                    import msvcrt
+                    lf.seek(0)
+                    msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
+            except Exception:
+                pass
+            try:
+                lf.close()
+            except Exception:
+                pass
+
+
+def release_grid_slot(profile_key: str):
+    """Giải phóng ô lưới khi trình duyệt của profile đóng."""
+    slots_path = _grid_slots_file()
+    lock_path = slots_path + ".lock"
+    key_str = str(profile_key or "")
+    if not key_str or not os.path.exists(slots_path):
+        return
+    lf = None
+    try:
+        lf = open(lock_path, "a+", encoding="utf-8")
+        if not IS_WIN:
+            import fcntl
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        else:
+            import msvcrt
+            lf.seek(0)
+            try:
+                msvcrt.locking(lf.fileno(), msvcrt.LK_LOCK, 1)
+            except Exception:
+                pass
+        with open(slots_path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+        new_state = {k: v for k, v in state.items() if not (isinstance(v, dict) and v.get("profile_key") == key_str)}
+        with open(slots_path, "w", encoding="utf-8") as f:
+            json.dump(new_state, f, ensure_ascii=False)
+    except Exception:
+        pass
+    finally:
+        if lf is not None:
+            try:
+                if not IS_WIN:
+                    import fcntl
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                else:
+                    import msvcrt
+                    lf.seek(0)
+                    msvcrt.locking(lf.fileno(), msvcrt.LK_UNLCK, 1)
+            except Exception:
+                pass
+            try:
+                lf.close()
+            except Exception:
+                pass
 

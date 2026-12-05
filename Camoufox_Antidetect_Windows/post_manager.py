@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import time
 import json
@@ -20,8 +21,9 @@ from ai_seo_helper import (
 )
 
 from platform_utils import (
-    BASE_DIR, FFMPEG_BIN, FFPROBE_BIN, SELECT_ALL_SHORTCUT,
-    get_subprocess_kwargs, detect_best_video_encoder, load_config
+    BASE_DIR, FFMPEG_BIN, FFPROBE_BIN, SELECT_ALL_SHORTCUT, PASTE_SHORTCUT,
+    get_subprocess_kwargs, detect_best_video_encoder, load_config,
+    allocate_grid_slot, release_grid_slot
 )
 from browser_runner import parse_proxy
 from proxy_bridge import setup_camoufox_proxy
@@ -140,6 +142,7 @@ def init_db():
         ("title_mode", "TEXT DEFAULT 'ai_rewrite'"),
         ("order_mode", "TEXT DEFAULT 'newest_first'"),
         ("crop_mode", "TEXT DEFAULT 'blur_9_16'"),
+        ("edit_mode", "TEXT DEFAULT 'ssma_standard'"),
         ("series_name", "TEXT DEFAULT ''"),
         ("jitter_enabled", "INTEGER DEFAULT 1"),
         ("health_score", "INTEGER DEFAULT 85"),
@@ -178,7 +181,8 @@ def init_db():
         ("audit_status", "TEXT DEFAULT 'PENDING'"),
         ("yt_status", "TEXT DEFAULT 'NONE'"),
         ("yt_video_url", "TEXT DEFAULT ''"),
-        ("created_at", "TEXT DEFAULT ''")
+        ("created_at", "TEXT DEFAULT ''"),
+        ("retry_count", "INTEGER DEFAULT 0")
     ]:
         try:
             conn.execute(f"ALTER TABLE videos ADD COLUMN {col} {col_type}")
@@ -193,22 +197,94 @@ def init_db():
     conn.commit()
     conn.close()
 
+_in_flight_video_ids: set[str] = set()
+_in_flight_guard = threading.Lock()
+
+
+def _extract_yt_video_id_from_url(url: str) -> str:
+    """Trích xuất YouTube video_id (11 ký tự) từ các dạng link Shorts / watch?v= / youtu.be."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    for pat in (
+        r"youtube\.com/shorts/([A-Za-z0-9_-]{11})",
+        r"[?&]v=([A-Za-z0-9_-]{11})",
+        r"youtu\.be/([A-Za-z0-9_-]{11})",
+    ):
+        m = re.search(pat, raw)
+        if m:
+            return m.group(1)
+    return ""
+
+
 def is_video_processed(video_id: str) -> bool:
+    """
+    Chỉ coi video là đã xử lý nếu đã ĐĂNG THÀNH CÔNG (PUBLISHED) hoặc LƯU NHÁP (DRAFTED),
+    hoặc đang có một luồng khác đang xử lý cùng video_id này.
+    Video bị FAILED sẽ KHÔNG bị bỏ qua — để hệ thống bắt buộc đăng lại đúng video đó cho tới khi thành công.
+    """
+    if not video_id:
+        return False
+    with _in_flight_guard:
+        if video_id in _in_flight_video_ids:
+            return True
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("""
+        SELECT 1 FROM videos 
+        WHERE status IN ('PUBLISHED', 'DRAFTED')
+          AND (
+              video_id = ? 
+              OR video_id LIKE ? 
+              OR local_4k_path LIKE ?
+              OR yt_video_url LIKE ?
+              OR yt_source_url LIKE ?
+          )
+    """, (video_id, f"%{video_id}%", f"%{video_id}%", f"%{video_id}%", f"%{video_id}%"))
+    exists = cur.fetchone() is not None
+    conn.close()
+    return exists
+
+
+def is_video_already_published_in_db(video_id: str) -> bool:
+    """Kiểm tra trực tiếp trong SQLite xem video_id đã ở trạng thái PUBLISHED hoặc DRAFTED chưa (chặn tuyệt đối đăng trùng)."""
     if not video_id:
         return False
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("""
-        SELECT 1 FROM videos 
-        WHERE video_id = ? 
-           OR video_id LIKE ? 
-           OR local_4k_path LIKE ?
-           OR yt_video_url LIKE ?
-           OR yt_source_url LIKE ?
-    """, (video_id, f"%{video_id}%", f"%{video_id}%", f"%{video_id}%", f"%{video_id}%"))
+        SELECT 1 FROM videos
+        WHERE status IN ('PUBLISHED', 'DRAFTED')
+          AND (
+              video_id = ?
+              OR yt_source_url LIKE ?
+          )
+    """, (video_id, f"%{video_id}%"))
     exists = cur.fetchone() is not None
     conn.close()
     return exists
+
+
+def get_pending_failed_video_for_channel(channel_id: int) -> dict | None:
+    """
+    Kiểm tra xem video gần nhất của kênh có đang ở trạng thái FAILED hay không.
+    Nếu có, trả về bản ghi đó để bắt buộc đăng lại ĐÚNG video này trước khi được phép chuyển sang video tiếp theo.
+    """
+    if not channel_id:
+        return None
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT * FROM videos WHERE channel_id = ? ORDER BY rowid DESC LIMIT 1",
+        (int(channel_id),),
+    )
+    row = cur.fetchone()
+    conn.close()
+    if row and (row["status"] or "").upper() == "FAILED":
+        return dict(row)
+    return None
+
 
 def save_video_record(
     video_id, profile_name, profile_dir, proxy_server,
@@ -224,15 +300,26 @@ def save_video_record(
     created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if not posted_date:
         posted_date = datetime.now().strftime("%Y-%m-%d")
+
+    prev_retry = 0
+    try:
+        r_prev = conn.execute("SELECT retry_count FROM videos WHERE video_id = ?", (video_id,)).fetchone()
+        if r_prev and r_prev[0] is not None:
+            prev_retry = int(r_prev[0])
+    except Exception:
+        prev_retry = 0
+
+    next_retry = (prev_retry + 1) if str(status or "").upper() == "FAILED" else prev_retry
+
     conn.execute("""
     INSERT OR REPLACE INTO videos 
     (video_id, profile_name, profile_dir, proxy_server, shorts_title, local_4k_path, caption, status, yt_status, yt_video_url, created_at,
      account_id, source_handle, tiktok_user, tiktok_video_url, yt_source_url, vpn_region, quality_str, duration, check_status, posted_date, channel_id,
-     crop_mode, series_name, episode_num)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     crop_mode, series_name, episode_num, retry_count)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (video_id, profile_name, profile_dir, proxy_server, shorts_title, local_4k_path, caption, status, yt_status, yt_video_url, created_at,
           account_id, source_handle, tiktok_user, tiktok_video_url, yt_source_url, vpn_region, quality_str, duration, check_status, posted_date, channel_id,
-          crop_mode, series_name, episode_num))
+          crop_mode, series_name, episode_num, next_retry))
     conn.commit()
     conn.close()
 
@@ -285,10 +372,12 @@ def add_tracked_channel(
     source_handle: str = "",
     daily_target: int = 2,
     status: str = "ACTIVE",
-    title_mode: str = "ai_rewrite",
+    title_mode: str = "keep_original",
     order_mode: str = "newest_first",
     crop_mode: str = "blur_9_16",
-    series_name: str = ""
+    series_name: str = "",
+    jitter_enabled: int = 1,
+    edit_mode: str = "ssma_standard"
 ):
     norm_url, parsed_handle = parse_youtube_channel_input(yt_url)
     if not source_handle:
@@ -298,6 +387,10 @@ def add_tracked_channel(
     norm_title_mode = "keep_original" if str(title_mode).strip().lower() == "keep_original" else "ai_rewrite"
     norm_order_mode = "oldest_first" if str(order_mode).strip().lower() == "oldest_first" else "newest_first"
     norm_crop_mode = str(crop_mode).strip() if crop_mode else "blur_9_16"
+    norm_edit_mode = str(edit_mode).strip().lower() if edit_mode else "ssma_standard"
+    if norm_edit_mode not in ("ssma_standard", "ssma_frame", "ssma_strong", "ssma_crop_tb", "light", "none"):
+        norm_edit_mode = "ssma_standard"
+    norm_jitter = 1 if int(jitter_enabled) else 0
 
     if not profile_dir:
         profile_dir = os.path.join(BASE_DIR, "profiles", profile_name.replace(" ", "_"))
@@ -307,10 +400,10 @@ def add_tracked_channel(
     conn.execute("""
     INSERT OR REPLACE INTO channels 
     (youtube_shorts_url, tiktok_user, vpn_region, profile_name, profile_dir, proxy_server, niche, post_to_tiktok, post_to_youtube, created_at,
-     account_id, source_handle, daily_target, status, title_mode, order_mode, crop_mode, series_name)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     account_id, source_handle, daily_target, status, title_mode, order_mode, crop_mode, edit_mode, series_name, jitter_enabled)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (norm_url, tiktok_user, vpn_region.upper(), profile_name, profile_dir, proxy_server, niche, post_to_tiktok, post_to_youtube, created_at,
-          account_id, source_handle, daily_target, status.upper(), norm_title_mode, norm_order_mode, norm_crop_mode, series_name.strip()))
+          account_id, source_handle, daily_target, status.upper(), norm_title_mode, norm_order_mode, norm_crop_mode, norm_edit_mode, series_name.strip(), norm_jitter))
     conn.commit()
     conn.close()
 
@@ -350,7 +443,7 @@ def update_channel_details(channel_id: int, data: dict):
     conn = sqlite3.connect(DB_PATH)
     fields = []
     vals = []
-    for k in ["account_id", "source_handle", "youtube_shorts_url", "tiktok_user", "vpn_region", "profile_name", "niche", "daily_target", "status", "title_mode", "order_mode", "post_to_tiktok", "post_to_youtube", "crop_mode", "series_name", "jitter_enabled"]:
+    for k in ["account_id", "source_handle", "youtube_shorts_url", "tiktok_user", "vpn_region", "profile_name", "niche", "daily_target", "status", "title_mode", "order_mode", "post_to_tiktok", "post_to_youtube", "crop_mode", "edit_mode", "series_name", "jitter_enabled"]:
         if k in data:
             fields.append(f"{k} = ?")
             vals.append(data[k])
@@ -403,6 +496,7 @@ def get_all_channels_kpi_summary(target_date: str = None) -> dict:
         ch_status = (ch.get("status") or "ACTIVE").upper()
         source_label = ch.get("source_handle") or ch.get("youtube_shorts_url", f"Kênh #{ch_id}")
         
+        pending_failed = get_pending_failed_video_for_channel(ch_id)
         info = {
             "id": ch_id,
             "account_id": ch.get("account_id") or f"acc_{ch_id}",
@@ -411,11 +505,21 @@ def get_all_channels_kpi_summary(target_date: str = None) -> dict:
             "profile_name": ch.get("profile_name", ""),
             "vpn_region": ch.get("vpn_region", "VN"),
             "status": ch_status,
-            "title_mode": (ch.get("title_mode") or "ai_rewrite").lower(),
+            "title_mode": (ch.get("title_mode") or "keep_original").lower(),
             "order_mode": (ch.get("order_mode") or "newest_first").lower(),
+            "crop_mode": ch.get("crop_mode") or "blur_9_16",
+            "edit_mode": (ch.get("edit_mode") or "ssma_standard").lower(),
+            "series_name": ch.get("series_name") or "",
+            "jitter_enabled": ch.get("jitter_enabled", 1),
+            "health_score": ch.get("health_score") or 0,
+            "health_status": ch.get("health_status") or "",
+            "last_audit_time": ch.get("last_audit_time") or "",
             "daily_target": daily_target,
             "posted": posted,
-            "missing": max(0, daily_target - posted)
+            "missing": max(0, daily_target - posted),
+            "pending_retry_video_id": pending_failed.get("video_id", "") if pending_failed else "",
+            "pending_retry_title": pending_failed.get("shorts_title", "") if pending_failed else "",
+            "pending_retry_count": int(pending_failed.get("retry_count") or 0) if pending_failed else 0,
         }
 
         if posted >= daily_target:
@@ -545,23 +649,20 @@ def verify_downloaded_file_quality(file_path: str, return_fps: bool = False):
         return False, 0, 0, err_lbl
 
 
-def edit_and_upscale_4k(raw_path: str, output_path: str, crop_mode: str = "blur_9_16", fake_mobile_camera: bool = True, log_callback=None) -> dict:
+def edit_and_upscale_4k(raw_path: str, output_path: str, crop_mode: str = "blur_9_16", fake_mobile_camera: bool = True, edit_mode: str = "ssma_standard", log_callback=None) -> dict:
     """
-    Video Remix Engine (FFmpeg Pipeline):
-    1. Zoom nhẹ 1.03x + crop trung tâm để đổi toàn bộ tọa độ pixel và mã băm hash frame.
-    2. Cắt chuyển đổi khung hình linh hoạt (original, blur_9_16 nền mờ nghệ thuật, crop_9_16, crop_1_1).
-    3. Bộ lọc unsharp (làm nét) + tương phản contrast 1.02, bão hòa saturation 1.04.
-    4. Bộ lọc âm thanh asetrate/atempo: đổi nhẹ dải tần 1.025x để lách Content ID nhưng giữ nguyên độ dài.
-    5. Xóa sạch toàn bộ Metadata gốc (-map_metadata -1) và chèn Metadata Camera Điện Thoại Thật (iPhone 15 Pro Max/S23 Ultra) để lách quét 0-view.
-    6. Hỗ trợ toàn bộ độ dài video (không cắt giới hạn 59s).
+    Video Auto-Edit & Remix Engine (SSMATool Style FFmpeg Pipeline):
+    - Hỗ trợ 6 chế độ: ssma_standard, ssma_frame, ssma_strong, ssma_crop_tb, light, none.
+    - Chống trùng lặp đa tầng: Zoom/Crop lệch tâm, cắt nhẹ đầu/đuôi, đổi tốc độ đồng bộ hình/tiếng,
+      chỉnh màu/hue, tiêm nhiễu vi mô pixel pHash, đổi pitch/EQ âm thanh, xóa metadata & giả lập Camera iPhone/Samsung.
     """
     rendered_path = render_anti_copyright_video(
         input_path=raw_path,
         output_path=output_path,
-        zoom_ratio=1.03,
         enable_audio_mod=True,
         crop_mode=crop_mode,
         fake_mobile_camera=fake_mobile_camera,
+        edit_mode=edit_mode,
         log_callback=log_callback
     )
 
@@ -665,10 +766,12 @@ def download_and_verify_youtube_video(video_url: str, log_callback=None) -> dict
         _log(f"✅ Đã tải xong video! Đo đạc thực tế ffprobe: {verified_qual}")
 
         canonical_url = f"https://www.youtube.com/shorts/{target_id}"
+        yt_tags = download_info.get("tags") or full_info.get("tags") or []
         return {
             "video_id": target_id,
             "title": (download_info.get("title") or full_info.get("title") or "").strip(),
             "description": (download_info.get("description") or full_info.get("description") or "").strip(),
+            "tags": yt_tags if isinstance(yt_tags, list) else [],
             "uploader": download_info.get("uploader", "YouTube Channel"),
             "url": canonical_url,
             "raw_path": raw_path,
@@ -804,6 +907,30 @@ def kill_profile_processes(profile_dir: str):
             else:
                 break
 
+def _lookup_profile_display_prefs(profile_dir: str) -> dict:
+    """Đọc cấu hình os / screen / locale đã lưu trong profiles.json theo thư mục profile."""
+    try:
+        profiles_file = os.path.join(BASE_DIR, "profiles.json")
+        if not os.path.exists(profiles_file):
+            return {}
+        target_norm = os.path.normcase(os.path.abspath(profile_dir))
+        folder_id = os.path.basename(os.path.normpath(profile_dir))
+        with open(profiles_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for p in data:
+            p_path = p.get("path", "")
+            p_abs = os.path.abspath(p_path if os.path.isabs(p_path) else os.path.join(BASE_DIR, p_path)) if p_path else ""
+            if (p_abs and os.path.normcase(p_abs) == target_norm) or (p.get("id") and p.get("id") == folder_id):
+                return {
+                    "os": (p.get("os") or "").strip(),
+                    "screen": (p.get("screen") or "").strip(),
+                    "locale": (p.get("locale") or "").strip(),
+                }
+    except Exception:
+        pass
+    return {}
+
+
 def _prepare_camoufox_kwargs(profile_dir: str, proxy_server: str = "", os_type: str = "windows", screen: str = "1920x1080", locale: str = "", headless: bool = False) -> dict:
     profile_dir = os.path.abspath(profile_dir)
     os.makedirs(profile_dir, exist_ok=True)
@@ -811,27 +938,51 @@ def _prepare_camoufox_kwargs(profile_dir: str, proxy_server: str = "", os_type: 
     # Đảm bảo dọn dẹp tiến trình cũ và file khóa
     kill_profile_processes(profile_dir)
 
+    # Kế thừa locale/os/screen thật của profile trong profiles.json nếu chưa truyền rõ
+    prefs = _lookup_profile_display_prefs(profile_dir)
+    eff_os = (os_type or prefs.get("os") or "windows").strip()
+    eff_screen = (screen or prefs.get("screen") or "1920x1080").strip()
+    eff_locale = (locale or prefs.get("locale") or "").strip()
+    # Chặn ngôn ngữ RTL (ur-PK / ar / fa / he) tự ép từ GeoIP khiến trình duyệt bị lật ngược phải-sang-trái và lỗi font
+    if not eff_locale or eff_locale.lower().split("-")[0] in ("ur", "ar", "fa", "he", "ps", "sd"):
+        eff_locale = "en-US"
+
+    launch_env = dict(os.environ)
+    launch_env["MOZ_NO_REMOTE"] = "1"
+
     camoufox_kwargs = {
         "headless": headless,
-        "os": os_type if os_type in ["windows", "macos", "linux"] else "windows",
+        "os": eff_os if eff_os in ["windows", "macos", "linux"] else "windows",
         "persistent_context": True,
         "user_data_dir": profile_dir,
         "humanize": True,
         "disable_coop": True,
         "canvas_noise": False,
+        "locale": eff_locale,
         "i_know_what_im_doing": True,
-        "timeout": 60000,
+        "timeout": 120000,
+        "args": ["-new-instance"],
+        "env": launch_env,
     }
 
-    if screen and "x" in screen:
+    if eff_screen and "x" in eff_screen:
         try:
-            w, h = map(int, screen.lower().split("x"))
+            w, h = map(int, eff_screen.lower().split("x"))
             camoufox_kwargs["screen"] = Screen(max_width=w, max_height=h)
         except Exception:
             pass
 
-    if locale.strip():
-        camoufox_kwargs["locale"] = locale.strip()
+    # Áp dụng bố cục chia lưới 10-16 cửa sổ cùng lúc khi mở trình duyệt hiển thị
+    if not headless:
+        slot_key = f"auto_{os.path.basename(os.path.normpath(profile_dir))}"
+        grid_rect = allocate_grid_slot(slot_key, owner_pid=os.getpid())
+        if grid_rect:
+            camoufox_kwargs["window"] = (grid_rect["w"], grid_rect["h"])
+            camoufox_kwargs["config"] = {
+                **camoufox_kwargs.get("config", {}),
+                "window.screenX": grid_rect["x"],
+                "window.screenY": grid_rect["y"],
+            }
 
     proxy_cfg, _ = setup_camoufox_proxy(proxy_server) if proxy_server else (None, None)
     if proxy_cfg:
@@ -863,73 +1014,141 @@ def open_profile_warmup(profile_dir: str, proxy_server: str = "", target_url: st
                         time.sleep(1)
             else:
                 raise
+        finally:
+            release_grid_slot(f"auto_{os.path.basename(os.path.normpath(profile_dir))}")
+            # Tự động đồng bộ ID TikTok mới nhất nếu người dùng vừa đổi tên/ID trong lúc mở Warmup
+            try:
+                from profile_manager import fetch_live_tiktok_identity, update_tiktok_id_on_disk
+                live = fetch_live_tiktok_identity(profile_dir, proxy_server or "", timeout=12)
+                if live.get("ok") and live.get("tiktok_id"):
+                    update_tiktok_id_on_disk(profile_dir, live["tiktok_id"], live.get("tiktok_nickname", ""))
+            except Exception:
+                pass
 
-def dismiss_tiktok_popups(page, logger=None):
+def dismiss_tiktok_popups(page, logger=None, allow_discard_old_draft: bool = False):
     """
     Tự động tắt các popup, overlay hướng dẫn (Joyride tour / tooltips / modal / TUXModal) của TikTok Studio
-    để tránh lỗi subtree intercepts pointer events.
+    CHỈ trong phạm vi modal/dialog để tuyệt đối KHÔNG BAO GIỜ bấm nhầm nút 'Discard' của form đăng video!
+
+    - allow_discard_old_draft=False (Mặc định, dùng sau khi đã nạp video):
+      * Tuyệt đối KHÔNG bấm nút Discard/Hủy bỏ.
+      * Nếu lỡ hiện modal "Discard this post?", tự động bấm "Continue editing" để giữ lại video đang đăng.
+    - allow_discard_old_draft=True (Chỉ dùng trước khi nạp file video lên /tiktokstudio/upload):
+      * Nếu TikTok hiện modal nhắc bản nháp cũ chưa lưu, bấm Discard trong modal đó để dọn sạch form.
     """
     def _log(msg):
         if logger:
             try: logger(msg)
             except Exception: pass
 
-    # 1. Bấm xác nhận các modal yêu cầu bật tính năng hoặc bỏ qua bản nháp
-    for btn_kw in [
+    modal_scopes = (
+        '.TUXModal',
+        '[data-floating-ui-portal]',
+        'div[role="dialog"]',
+        '[class*="react-joyride"]',
+        '[class*="Modal__"]',
+    )
+
+    def _scoped(btn_sel: str) -> str:
+        return ", ".join(f"{scope} {btn_sel}" for scope in modal_scopes)
+
+    # 0. Xử lý riêng modal "Discard this post?" / "Bỏ bài đăng này?"
+    try:
+        discard_modal_action = page.evaluate("""(allowDiscard) => {
+            const dialogs = Array.from(document.querySelectorAll('.TUXModal, [data-floating-ui-portal], div[role="dialog"], [class*="Modal__"]'));
+            for (const dlg of dialogs) {
+                const style = window.getComputedStyle(dlg);
+                const rect = dlg.getBoundingClientRect();
+                if (style.display === 'none' || style.visibility === 'hidden' || rect.width === 0 || rect.height === 0) continue;
+                const txt = (dlg.innerText || dlg.textContent || '').toLowerCase();
+                const isDiscardModal = (
+                    txt.includes('discard this post') ||
+                    txt.includes('edits will be discarded') ||
+                    txt.includes('descartar esta publicación') ||
+                    txt.includes('abandonner cette publication') ||
+                    txt.includes('supprimer cette publication') ||
+                    txt.includes('bỏ bài đăng') ||
+                    txt.includes('hủy bài đăng') ||
+                    txt.includes('unsaved draft') ||
+                    txt.includes('bản nháp chưa lưu')
+                );
+                if (!isDiscardModal) continue;
+
+                const btns = Array.from(dlg.querySelectorAll('button, div[role="button"]'));
+                if (allowDiscard) {
+                    const discardBtn = btns.find(b => ['discard', 'hủy bỏ', 'loại bỏ', 'bỏ bản nháp', 'descartar', 'abandonner', 'supprimer'].includes((b.innerText || b.textContent || '').trim().toLowerCase()));
+                    if (discardBtn) { discardBtn.click(); return 'discarded_old_draft'; }
+                } else {
+                    const keepBtn = btns.find(b => {
+                        const t = (b.innerText || b.textContent || '').trim().toLowerCase();
+                        return t.includes('continue editing') || t.includes('tiếp tục chỉnh sửa') || t.includes('seguir editando') || t.includes('continuer à modifier') || t === 'cancel' || t === 'hủy' || t === 'annuler';
+                    });
+                    if (keepBtn) { keepBtn.click(); return 'kept_current_post'; }
+                }
+            }
+            return '';
+        }""", bool(allow_discard_old_draft))
+        if discard_modal_action == 'discarded_old_draft':
+            _log("🧹 Đã bỏ qua bản nháp cũ còn sót trước khi nạp video mới.")
+            time.sleep(0.6)
+        elif discard_modal_action == 'kept_current_post':
+            _log("🛡️ Đã bấm 'Continue editing' để bảo vệ video đang đăng khỏi modal Discard.")
+            time.sleep(0.5)
+    except Exception:
+        pass
+
+    # 1. Chỉ xử lý các nút xác nhận / đóng popup BÊN TRONG modal/dialog/tour (tuyệt đối không chạm nút trên trang chính)
+    safe_modal_buttons = [
         'button:has-text("Turn on")',
         'button:has-text("Activar")',
         'button:has-text("Bật")',
         'button:has-text("Confirm")',
         'button:has-text("Confirmar")',
         'button:has-text("Xác nhận")',
-        'button:has-text("Discard")',
-        'button:has-text("Hủy bỏ")',
-        'button:has-text("Loại bỏ")',
-        'button:has-text("Bỏ bản nháp")',
         'button:has-text("Post anyway")',
+        'button:has-text("Post now")',
+        'button:has-text("Publicar ahora")',
+        'button:has-text("Publier maintenant")',
+        'button:has-text("Publier quand même")',
         'button:has-text("Đăng ngay")',
         'button:has-text("Tiếp tục đăng")',
         'button:has-text("Got it")',
         'button:has-text("Entendido")',
+        'button:has-text("Compris")',
         'button:has-text("Đã hiểu")',
         'button:has-text("Skip")',
+        'button:has-text("Ignorer")',
         'button:has-text("Bỏ qua")',
         'button:has-text("Dismiss")',
         'button:has-text("Aceptar")',
+        'button:has-text("Accepter")',
         'button[aria-label="Close"]',
         'button[aria-label="Đóng"]',
-        'button[aria-label="Cerrar"]'
-    ]:
+        'button[aria-label="Cerrar"]',
+        'button[aria-label="Fermer"]',
+    ]
+
+    for btn_kw in safe_modal_buttons:
         try:
-            btn = page.locator(f'.TUXModal {btn_kw}, [data-floating-ui-portal] {btn_kw}, div[role="dialog"] {btn_kw}, {btn_kw}').first
+            btn = page.locator(_scoped(btn_kw)).first
             if btn.count() > 0 and btn.is_visible():
+                btn_txt = (btn.inner_text() or "").strip().lower()
+                # Chốt chặn an toàn tuyệt đối: không bao giờ bấm nút có chữ Discard/Delete/Remove
+                if any(bad in btn_txt for bad in ("discard", "delete", "remove", "xóa", "loại bỏ", "hủy bỏ")):
+                    continue
                 btn.click(force=True, timeout=1200)
                 _log(f"⚡ Đã xử lý popup TikTok Studio: {btn_kw}")
                 time.sleep(0.5)
         except Exception:
             pass
 
-    # 1.1 Quét JS thông minh các button xử lý nhanh (Discard unsaved draft / Turn on checks / Post anyway)
-    try:
-        page.evaluate("""() => {
-            const buttons = Array.from(document.querySelectorAll('button, div[role="button"], a[role="button"]'));
-            for (const b of buttons) {
-                const text = (b.innerText || b.textContent || '').trim().toLowerCase();
-                if (['discard', 'hủy bỏ', 'loại bỏ', 'bỏ bản nháp', 'post anyway', 'đăng ngay', 'tiếp tục đăng'].includes(text)) {
-                    b.click();
-                }
-            }
-        }""")
-    except Exception:
-        pass
-
-    # 2. Xóa sạch overlay DOM nếu vẫn còn sót chắn chuột
+    # 2. Xóa sạch overlay Joyride/tooltip nếu vẫn còn sót chắn chuột (không xóa modal thật đang hiển thị)
     try:
         page.evaluate("""() => {
             try {
                 const joyride = document.getElementById('react-joyride-portal');
                 if (joyride) joyride.remove();
-                document.querySelectorAll('.react-joyride__overlay, .react-joyride__spotlight, [class*="joyride"], .tiktok-modal-mask').forEach(el => el.remove());
+                document.querySelectorAll('.react-joyride__overlay, .react-joyride__spotlight, [class*="joyride"]').forEach(el => el.remove());
             } catch (e) {}
         }""")
     except Exception:
@@ -1277,15 +1496,25 @@ def fill_tiktok_caption(page, caption: str, logger=None):
     except Exception as e_ins:
         _l(f"⚠️ insert_text gặp sự cố: {e_ins}")
 
-    # Kiểm tra xem text thực tế trong ô đã đúng chưa
+    # Kiểm tra xem text thực tế trong ô đã khớp caption chưa (tránh dính tên file hoặc bị cắt cụt)
     current_text = page.evaluate("""() => {
         const el = document.querySelector('div[contenteditable="true"], div.public-DraftEditor-content');
         return el ? (el.innerText || el.textContent || '').trim() : '';
     }""")
 
-    # Nếu ô vẫn còn dính tên file cũ (_remix) hoặc độ dài không đạt yêu cầu -> Fallback dán clipboard
-    if not current_text or "_remix" in current_text or len(current_text) < 10:
-        _l("⚠️ Kích hoạt phương thức Clipboard Paste bổ trợ cho TikTok Caption...")
+    expected_norm = re.sub(r"\s+", " ", caption.strip())
+    current_norm = re.sub(r"\s+", " ", (current_text or "").strip())
+    expected_prefix = expected_norm[:min(15, len(expected_norm))]
+    looks_wrong = (
+        not current_norm
+        or "_remix" in current_norm
+        or "_raw" in current_norm
+        or current_norm.lower().endswith(".mp4")
+        or (expected_prefix and expected_prefix not in current_norm)
+    )
+
+    if looks_wrong:
+        _l(f"⚠️ Kích hoạt phương thức Clipboard Paste ({PASTE_SHORTCUT}) bổ trợ cho TikTok Caption...")
         try:
             caption_box.click(force=True)
             page.keyboard.press(SELECT_ALL_SHORTCUT)
@@ -1296,16 +1525,153 @@ def fill_tiktok_caption(page, caption: str, logger=None):
                     navigator.clipboard.writeText(txt);
                 }
             }""", caption)
-            page.keyboard.press("Control+v")
+            page.keyboard.press(PASTE_SHORTCUT)
             time.sleep(0.5)
         except Exception:
             pass
+
+    # Đóng dropdown gợi ý hashtag (#daily...) nếu đang mở che khuất các nút/modal bên dưới
+    try:
+        page.keyboard.press("Escape")
+        time.sleep(0.25)
+    except Exception:
+        pass
 
     final_len = page.evaluate("""() => {
         const el = document.querySelector('div[contenteditable="true"], div.public-DraftEditor-content');
         return el ? (el.innerText || el.textContent || '').trim().length : 0;
     }""")
     _l(f"✅ Đã hoàn tất nhập Caption ({final_len} ký tự).")
+
+
+def _locate_tiktok_studio_button(page, action: str = "post"):
+    """
+    Tìm chính xác nút Post (Đăng) hoặc Save Draft (Lưu nháp) ĐANG HIỂN THỊ trên form đăng TikTok Studio.
+    - Ưu tiên data-e2e chính thức của TikTok (hoạt động mọi ngôn ngữ: EN/VI/ES/FR/PT/DE...).
+    - Chỉ chọn nút đang visible thực sự (tránh .last chọn nhầm nút ẩn gây Timeout 30000ms khi scroll).
+    - Khớp text chính xác (không match nhầm 'Posts' ở sidebar hay 'Discard this post?').
+    """
+    e2e_selectors = (
+        [
+            'button[data-e2e="post_video_button"]',
+            '[data-e2e="post_video_button"] button',
+            '[data-e2e="post_video_button"]',
+            'div[class*="btn-post"] button',
+        ]
+        if action == "post"
+        else [
+            'button[data-e2e="save_draft_button"]',
+            '[data-e2e="save_draft_button"] button',
+            '[data-e2e="save_draft_button"]',
+            'div[class*="btn-draft"] button',
+        ]
+    )
+
+    for sel in e2e_selectors:
+        try:
+            loc = page.locator(sel)
+            cnt = loc.count()
+            for i in range(cnt):
+                cand = loc.nth(i)
+                if cand.is_visible():
+                    return cand
+        except Exception:
+            continue
+
+    # Fallback đa ngôn ngữ: gắn tag lên đúng nút đang hiển thị ngoài sidebar/modal
+    tag_attr = f"data-ag-tt-{action}"
+    try:
+        found = page.evaluate(r"""({ action, tagAttr }) => {
+            document.querySelectorAll(`[${tagAttr}]`).forEach(el => el.removeAttribute(tagAttr));
+            const exactPost = new Set(['post', 'đăng', 'publicar', 'publier', 'publish', 'postar', 'veröffentlichen', '投稿']);
+            const draftTerms = [
+                'save draft', 'save to drafts', 'draft', 'drafts',
+                'lưu bản nháp', 'lưu vào bản nháp', 'bản nháp',
+                'guardar borrador', 'guardar en borradores',
+                'enregistrer le brouillon', 'enregistrer comme brouillon', 'brouillon', 'brouillons'
+            ];
+            const isExcluded = (el) => {
+                let p = el;
+                while (p) {
+                    const tag = (p.tagName || '').toLowerCase();
+                    const role = (p.getAttribute && p.getAttribute('role') || '').toLowerCase();
+                    const cls = (typeof p.className === 'string' ? p.className : '').toLowerCase();
+                    if (tag === 'nav' || tag === 'aside' || role === 'navigation' || role === 'dialog' ||
+                        cls.includes('sidebar') || cls.includes('tuxmodal')) {
+                        return true;
+                    }
+                    p = p.parentElement;
+                }
+                return false;
+            };
+            const candidates = Array.from(document.querySelectorAll('button, div[role="button"]')).filter(el => {
+                if (isExcluded(el)) return false;
+                const st = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 10 && r.height > 10;
+            });
+            // Duyệt ngược để ưu tiên nút ở phần footer của form đăng
+            for (let i = candidates.length - 1; i >= 0; i--) {
+                const el = candidates[i];
+                const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                if (!txt || txt.includes('discard') || txt.includes('hủy') || txt.includes('supprimer')) continue;
+                if (action === 'post' && exactPost.has(txt)) {
+                    el.setAttribute(tagAttr, '1');
+                    return true;
+                }
+                if (action === 'draft' && draftTerms.some(d => txt === d || txt.includes(d))) {
+                    el.setAttribute(tagAttr, '1');
+                    return true;
+                }
+            }
+            return false;
+        }""", {"action": action, "tagAttr": tag_attr})
+        if found:
+            btn = page.locator(f'[{tag_attr}="1"]').first
+            if btn.count() > 0 and btn.is_visible():
+                return btn
+    except Exception:
+        pass
+    return None
+
+
+def _is_tiktok_button_disabled(btn) -> bool:
+    """Kiểm tra nút TikTok có đang bị disable hoặc loading hay không."""
+    try:
+        if btn.is_disabled():
+            return True
+        if (btn.get_attribute("aria-disabled") or "").lower() == "true":
+            return True
+        if (btn.get_attribute("data-loading") or "").lower() == "true":
+            return True
+        cls = (btn.get_attribute("class") or "").lower()
+        if "disabled" in cls or "is-loading" in cls:
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def _safe_scroll_and_click_tiktok_button(page, btn, logger=None):
+    """Cuộn tới nút an toàn (không bao giờ treo 30s) rồi click với cơ chế fallback nhiều tầng."""
+    try:
+        btn.scroll_into_view_if_needed(timeout=5000)
+    except Exception:
+        try:
+            btn.evaluate("el => el.scrollIntoView({block: 'center', behavior: 'instant'})")
+        except Exception:
+            pass
+    time.sleep(0.3)
+    try:
+        btn.click(timeout=5000)
+        return
+    except Exception:
+        dismiss_tiktok_popups(page, logger, allow_discard_old_draft=False)
+    try:
+        btn.click(force=True, timeout=5000)
+        return
+    except Exception:
+        btn.evaluate("el => el.click()")
 
 # ================= 4. TIKTOK STUDIO AUTOMATION (CAMOUFOX) =================
 def upload_to_tiktok_with_fallback(
@@ -1344,7 +1710,7 @@ def upload_to_tiktok_with_fallback(
                 _log("🌐 Điều hướng đến TikTok Studio Upload...")
                 page.goto("https://www.tiktok.com/tiktokstudio/upload", timeout=60000)
                 time.sleep(3)
-                dismiss_tiktok_popups(page, _log)
+                dismiss_tiktok_popups(page, _log, allow_discard_old_draft=True)
 
                 # Kiểm tra nếu chưa đăng nhập -> Thử auto login nếu profile có lưu tài khoản
                 if "login" in page.url or page.locator('button:has-text("Log in"), button:has-text("Đăng nhập")').count() > 0:
@@ -1360,13 +1726,13 @@ def upload_to_tiktok_with_fallback(
                                 auto_login_tiktok(page, acfg["creds"], logger=_log)
                                 time.sleep(4)
                                 page.goto("https://www.tiktok.com/tiktokstudio/upload", timeout=60000)
-                                dismiss_tiktok_popups(page, _log)
+                                dismiss_tiktok_popups(page, _log, allow_discard_old_draft=True)
                         except Exception as e:
                             _log(f"❌ Auto login thất bại: {e}")
 
                 # 1. Tải file video lên TikTok
                 _log("📁 Đang đưa file video vào trình tải lên TikTok...")
-                dismiss_tiktok_popups(page, _log)
+                dismiss_tiktok_popups(page, _log, allow_discard_old_draft=True)
                 file_input = page.locator('input[type="file"]')
                 file_input.wait_for(state="attached", timeout=35000)
                 file_input.set_input_files(video_4k_path)
@@ -1378,19 +1744,41 @@ def upload_to_tiktok_with_fallback(
                 # 3. Chờ video upload hoàn tất lên máy chủ TikTok (Upload 100%)
                 _log("⏳ Đang tải video lên máy chủ TikTok và đợi nạp hoàn tất...")
                 upload_finished = False
+                upload_retries = 0
                 for up_tick in range(60):  # Tối đa 180s (60 x 3s)
                     time.sleep(3)
                     if up_tick % 3 == 0:
-                        dismiss_tiktok_popups(page, _log)
+                        dismiss_tiktok_popups(page, _log, allow_discard_old_draft=False)
 
-                    post_btn_chk = page.locator('button:has-text("Post"), button:has-text("Đăng"), button:has-text("Publicar")').last
-                    if post_btn_chk.count() > 0:
-                        is_dis = post_btn_chk.is_disabled() or (post_btn_chk.get_attribute("aria-disabled") or "").lower() == "true"
-                        if not is_dis:
-                            upload_finished = True
-                            _log("✅ Video đã tải lên hoàn tất (Nút Đăng/Publicar đã sẵn sàng)!")
-                            break
+                    # Nếu TikTok hiện modal "Couldn't process" / nút Retry giữa chừng -> tự bấm Retry (tối đa 2 lần), quá 2 lần thì dừng sớm báo lỗi rõ ràng
+                    try:
+                        has_process_err = page.evaluate("""() => {
+                            const dialogs = Array.from(document.querySelectorAll('.TUXModal, [data-floating-ui-portal], div[role="dialog"], [class*="Modal__"]'));
+                            for (const dlg of dialogs) {
+                                const r = dlg.getBoundingClientRect();
+                                if (r.width === 0 || r.height === 0) continue;
+                                const t = (dlg.innerText || '').toLowerCase();
+                                if (t.includes("couldn't process") || t.includes('could not process') || t.includes('something went wrong') || t.includes('không thể xử lý') || t.includes('impossible de traiter')) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }""")
+                        retry_btn = page.locator('button:has-text("Retry"), button:has-text("Thử lại"), button:has-text("Reintentar"), button:has-text("Réessayer")').first
+                        if retry_btn.count() > 0 and retry_btn.is_visible():
+                            if upload_retries < 2:
+                                upload_retries += 1
+                                _log(f"🔄 TikTok báo lỗi xử lý/tải tạm thời — tự động bấm Retry (lần {upload_retries}/2)...")
+                                retry_btn.click(force=True, timeout=2000)
+                                time.sleep(3)
+                                continue
+                            elif has_process_err:
+                                _log("❌ TikTok Studio báo 'Couldn't process' liên tiếp sau 2 lần Retry!")
+                                return {"action": "FAILED", "check_status": "LỖI TIKTOK: Couldn't process (TikTok không xử lý được file video)", "video_url": ""}
+                    except Exception:
+                        pass
 
+                    post_btn_chk = _locate_tiktok_studio_button(page, "post")
                     prog_info = page.evaluate("""() => {
                         const prog = document.querySelector('[class*="progress"], [class*="upload-progress"], [class*="upload-info"]');
                         if (prog) return prog.innerText.trim();
@@ -1398,7 +1786,19 @@ def upload_to_tiktok_with_fallback(
                         if (uploadedBadge) return uploadedBadge.innerText.trim();
                         return "";
                     }""")
-                    if prog_info and any(k in prog_info.lower() for k in ["uploaded", "subido", "hoàn tất", "100%"]):
+                    still_uploading = bool(
+                        prog_info
+                        and any(k in prog_info.lower() for k in ("uploading", "đang tải", "subiendo", "téléversement", "en cours"))
+                        and "100%" not in prog_info
+                        and "uploaded" not in prog_info.lower()
+                    )
+
+                    if post_btn_chk is not None and not still_uploading and not _is_tiktok_button_disabled(post_btn_chk):
+                        upload_finished = True
+                        _log("✅ Video đã tải lên hoàn tất (Nút Đăng/Post/Publier đã sẵn sàng)!")
+                        break
+
+                    if prog_info and any(k in prog_info.lower() for k in ["uploaded", "subido", "téléversé", "hoàn tất", "100%"]):
                         upload_finished = True
                         _log(f"✅ Video đã tải lên hoàn tất: {prog_info}")
                         break
@@ -1463,7 +1863,7 @@ def upload_to_tiktok_with_fallback(
                             pass
                         page.goto("https://www.tiktok.com/tiktokstudio/upload", timeout=60000, wait_until="domcontentloaded")
                         time.sleep(3)
-                        dismiss_tiktok_popups(page, _log)
+                        dismiss_tiktok_popups(page, _log, allow_discard_old_draft=True)
 
                         file_input = page.locator('input[type="file"]')
                         file_input.wait_for(state="attached", timeout=35000)
@@ -1482,37 +1882,61 @@ def upload_to_tiktok_with_fallback(
 
 
                 # 5. QUYẾT ĐỊNH ĐĂNG HOẶC LƯU NHÁP (TẦNG 2)
-                dismiss_tiktok_popups(page, _log)
+                dismiss_tiktok_popups(page, _log, allow_discard_old_draft=False)
                 if is_green:
-                    _log("🚀 Video đạt chuẩn bản quyền! Chuẩn bị bấm nút Đăng (Post / Publicar)...")
-                    post_btn = page.locator('button:has-text("Post"), button:has-text("Đăng"), button:has-text("Publicar")').last
-                    post_btn.scroll_into_view_if_needed()
+                    _log("🚀 Video đạt chuẩn bản quyền! Chuẩn bị bấm nút Đăng (Post / Publicar / Publier)...")
+                    # Cuộn xuống cuối form trước để nút Đăng luôn hiện trong viewport
+                    try:
+                        page.evaluate("""() => {
+                            document.querySelectorAll('main, [class*="upload"], [class*="scroll"]').forEach(c => {
+                                try { c.scrollTop = c.scrollHeight; } catch (e) {}
+                            });
+                            window.scrollTo(0, document.body.scrollHeight);
+                        }""")
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
 
-                    # Đảm bảo nút Đăng đã enabled thực sự
+                    # Chờ nút Đăng xuất hiện và enabled thực sự (tối đa 40s)
+                    post_btn = None
                     for wait_b in range(20):
-                        if post_btn.count() > 0 and not post_btn.is_disabled() and (post_btn.get_attribute("aria-disabled") or "").lower() != "true":
+                        post_btn = _locate_tiktok_studio_button(page, "post")
+                        if post_btn is not None and not _is_tiktok_button_disabled(post_btn):
                             break
                         time.sleep(2)
-                        dismiss_tiktok_popups(page, _log)
+                        dismiss_tiktok_popups(page, _log, allow_discard_old_draft=False)
 
-                    try:
-                        post_btn.click(timeout=5000)
-                    except Exception:
-                        dismiss_tiktok_popups(page, _log)
-                        post_btn.click(force=True)
+                    if post_btn is None:
+                        vis_btns = []
+                        try:
+                            vis_btns = page.evaluate("""() => Array.from(document.querySelectorAll('button, div[role="button"]'))
+                                .filter(b => b.getBoundingClientRect().width > 0)
+                                .map(b => (b.innerText || '').trim())
+                                .filter(Boolean).slice(0, 15)""")
+                        except Exception:
+                            pass
+                        raise RuntimeError(f"Không tìm thấy nút Đăng (Post/Publier) đang hiển thị! Các nút hiện có: {vis_btns}")
+
+                    _safe_scroll_and_click_tiktok_button(page, post_btn, _log)
 
                     _log("⏳ Đã bấm nút Đăng! Đang chờ TikTok Studio xác nhận xuất bản video...")
 
-                    # Bấm nút xác nhận trên modal nếu có (VD: "¿Seguir con la publicación?" -> "Publicar ahora")
+                    # Bấm nút xác nhận trên modal nếu có (VD: "¿Seguir con la publicación?" -> "Publicar ahora" / "Publier maintenant")
                     time.sleep(1.5)
                     for post_confirm_sel in [
-                        'button:has-text("Publicar ahora")',
-                        'button:has-text("Post now")',
-                        'button:has-text("Đăng ngay")',
-                        'button:has-text("Publish now")',
+                        'div[role="dialog"] button:has-text("Publicar ahora")',
+                        'div[role="dialog"] button:has-text("Publier maintenant")',
+                        'div[role="dialog"] button:has-text("Post now")',
+                        'div[role="dialog"] button:has-text("Đăng ngay")',
+                        'div[role="dialog"] button:has-text("Publish now")',
                         'div[role="dialog"] button:has-text("Publicar")',
+                        'div[role="dialog"] button:has-text("Publier")',
                         'div[role="dialog"] button:has-text("Post")',
-                        'div[role="dialog"] button:has-text("Đăng")'
+                        'div[role="dialog"] button:has-text("Đăng")',
+                        '.TUXModal button:has-text("Post now")',
+                        '.TUXModal button:has-text("Publier maintenant")',
+                        '.TUXModal button:has-text("Publicar ahora")',
+                        '.TUXModal button:has-text("Đăng ngay")',
                     ]:
                         try:
                             cf_btn = page.locator(post_confirm_sel).first
@@ -1528,14 +1952,17 @@ def upload_to_tiktok_with_fallback(
                     publish_confirmed = False
                     for conf_tick in range(25):  # Chờ tối đa 50s
                         time.sleep(2)
-                        dismiss_tiktok_popups(page, _log)
+                        dismiss_tiktok_popups(page, _log, allow_discard_old_draft=False)
 
-                        # Kiểm tra lại nút Publicar ahora nếu modal xuất hiện muộn
+                        # Kiểm tra lại nút Publicar ahora / Publier maintenant nếu modal xuất hiện muộn
                         for post_confirm_sel in [
-                            'button:has-text("Publicar ahora")',
-                            'button:has-text("Post now")',
-                            'button:has-text("Đăng ngay")',
-                            'button:has-text("Publish now")'
+                            'div[role="dialog"] button:has-text("Publicar ahora")',
+                            'div[role="dialog"] button:has-text("Publier maintenant")',
+                            'div[role="dialog"] button:has-text("Post now")',
+                            'div[role="dialog"] button:has-text("Đăng ngay")',
+                            'div[role="dialog"] button:has-text("Publish now")',
+                            '.TUXModal button:has-text("Post now")',
+                            '.TUXModal button:has-text("Publier maintenant")',
                         ]:
                             try:
                                 cf_btn = page.locator(post_confirm_sel).first
@@ -1559,9 +1986,10 @@ def upload_to_tiktok_with_fallback(
                             const successKws = [
                                 "your video has been published", "your video was published",
                                 "tu video se ha publicado", "tu video ha sido publicado",
+                                "votre vidéo a été publiée", "vidéo publiée",
                                 "video của bạn đã được xuất bản", "video của bạn đã được đăng",
-                                "manage your posts", "administrar tus publicaciones", "quản lý bài viết",
-                                "post another video", "publicar otro video"
+                                "manage your posts", "administrar tus publicaciones", "gérer vos publications", "quản lý bài viết",
+                                "post another video", "publicar otro video", "publier une autre vidéo"
                             ];
                             return successKws.some(k => txt.includes(k));
                         }""")
@@ -1589,19 +2017,10 @@ def upload_to_tiktok_with_fallback(
                         return {"action": "FAILED", "check_status": "LỖI: Chưa nhận được xác nhận đăng từ TikTok Studio", "video_url": ""}
                 else:
                     _log("⚠️ Video vẫn dính cảnh báo bản quyền. Tự động chuyển sang Lưu Bản Nháp (Draft) an toàn...")
-                    draft_btn = page.locator(
-                        'button:has-text("Save to drafts"), '
-                        'button:has-text("Drafts"), '
-                        'button:has-text("Lưu vào bản nháp"), '
-                        'button:has-text("Bản nháp"), '
-                        'button:has-text("Guardar en borradores")'
-                    ).first
-                    draft_btn.scroll_into_view_if_needed()
-                    try:
-                        draft_btn.click(timeout=5000)
-                    except Exception:
-                        dismiss_tiktok_popups(page, _log)
-                        draft_btn.click(force=True)
+                    draft_btn = _locate_tiktok_studio_button(page, "draft")
+                    if draft_btn is None:
+                        raise RuntimeError("Không tìm thấy nút Lưu bản nháp (Save draft / Brouillon) trên TikTok Studio!")
+                    _safe_scroll_and_click_tiktok_button(page, draft_btn, _log)
                     time.sleep(6)
                     _log("🛡️ Đã lưu an toàn vào bản nháp TikTok!")
                     return {"action": "DRAFTED", "check_status": "Content Check Lite: CẢNH BÁO (ĐÃ LƯU NHÁP AN TOÀN)"}
@@ -1610,6 +2029,8 @@ def upload_to_tiktok_with_fallback(
                 err_msg = str(e).split("\n")[0].strip()
                 _log(f"❌ Lỗi quy trình TikTok Studio: {err_msg}")
                 return {"action": "FAILED", "check_status": f"LỖI TIKTOK: {err_msg}"}
+            finally:
+                release_grid_slot(f"auto_{os.path.basename(os.path.normpath(profile_dir))}")
 
 # ================= 5. YOUTUBE SHORTS STUDIO (CAMOUFOX) =================
 def upload_to_youtube_studio(
@@ -1864,6 +2285,100 @@ def delete_tiktok_video_and_file(video_record: dict, log_callback = None) -> boo
                 return False
 
 # ================= 7. FULL PIPELINE: LOCAL VIDEO TO CHANNELS =================
+def _is_inside_downloads_dir(file_path: str) -> bool:
+    """Chốt chặn an toàn: chỉ trả True nếu file nằm thực sự bên trong thư mục downloads/ của app."""
+    if not file_path:
+        return False
+    try:
+        dl_root = os.path.abspath(os.path.join(BASE_DIR, "downloads"))
+        abs_target = os.path.abspath(file_path)
+        return os.path.commonpath([abs_target, dl_root]) == dl_root and abs_target != dl_root
+    except Exception:
+        return False
+
+
+def cleanup_downloaded_video_files(paths: list[str], log_callback=None) -> dict:
+    """
+    Xóa an toàn các file video tạm trong thư mục downloads/ sau khi đã đăng thành công lên TikTok.
+    Tuyệt đối không bao giờ xóa file nằm ngoài downloads/.
+    """
+    def _log(msg):
+        print(f"[Cleanup]: {msg}")
+        if log_callback:
+            try:
+                log_callback(msg)
+            except Exception:
+                pass
+
+    candidates = set()
+    for p in (paths or []):
+        if not p:
+            continue
+        candidates.add(os.path.abspath(p))
+        if str(p).lower().endswith(".mp4"):
+            candidates.add(os.path.abspath(str(p).replace(".mp4", "_remedy.mp4")))
+
+    deleted_count = 0
+    freed_bytes = 0
+    for abs_p in sorted(candidates):
+        if not _is_inside_downloads_dir(abs_p):
+            continue
+        if os.path.isfile(abs_p):
+            try:
+                fsize = os.path.getsize(abs_p)
+                os.remove(abs_p)
+                deleted_count += 1
+                freed_bytes += fsize
+            except Exception as e:
+                _log(f"⚠️ Không thể xóa file tạm {os.path.basename(abs_p)}: {e}")
+
+    freed_mb = round(freed_bytes / (1024 * 1024), 2)
+    if deleted_count > 0:
+        _log(f"🧹 Đã tự động dọn {deleted_count} file trong downloads/ (giải phóng {freed_mb} MB).")
+    return {"deleted_count": deleted_count, "freed_bytes": freed_bytes, "freed_mb": freed_mb}
+
+
+def get_downloads_folder_stats() -> dict:
+    """Thống kê số lượng file và dung lượng (MB) hiện có trong thư mục downloads/."""
+    dl_root = os.path.abspath(os.path.join(BASE_DIR, "downloads"))
+    if not os.path.isdir(dl_root):
+        return {"file_count": 0, "total_bytes": 0, "total_mb": 0.0}
+    file_count = 0
+    total_bytes = 0
+    try:
+        for name in os.listdir(dl_root):
+            fp = os.path.join(dl_root, name)
+            if os.path.isfile(fp):
+                file_count += 1
+                try:
+                    total_bytes += os.path.getsize(fp)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return {
+        "file_count": file_count,
+        "total_bytes": total_bytes,
+        "total_mb": round(total_bytes / (1024 * 1024), 1),
+    }
+
+
+def clear_downloads_folder(log_callback=None) -> dict:
+    """Dọn sạch toàn bộ file video tạm trong thư mục downloads/ theo yêu cầu người dùng."""
+    dl_root = os.path.abspath(os.path.join(BASE_DIR, "downloads"))
+    if not os.path.isdir(dl_root):
+        return {"ok": True, "deleted_count": 0, "freed_mb": 0.0, "stats": get_downloads_folder_stats()}
+    all_files = [
+        os.path.join(dl_root, name)
+        for name in os.listdir(dl_root)
+        if os.path.isfile(os.path.join(dl_root, name))
+    ]
+    res = cleanup_downloaded_video_files(all_files, log_callback=log_callback)
+    res["ok"] = True
+    res["stats"] = get_downloads_folder_stats()
+    return res
+
+
 def process_and_upload_local_video(
     video_path: str,
     title: str,
@@ -1883,7 +2398,10 @@ def process_and_upload_local_video(
     log_callback = None,
     crop_mode: str = "blur_9_16",
     series_name: str = "",
-    episode_num: int = 0
+    episode_num: int = 0,
+    preserve_original_caption: bool = False,
+    edit_mode: str = "ssma_standard",
+    extra_cleanup_paths: list[str] | None = None
 ) -> dict:
     """
     Quy trình xử lý hoàn chỉnh từ file video máy tính:
@@ -1905,6 +2423,101 @@ def process_and_upload_local_video(
 
     if not video_id:
         video_id = f"local_{datetime.now().strftime('%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
+
+    # CHỐT CHẶN CHỐNG ĐĂNG TRÙNG TUYỆT ĐỐI (cả trong DB lẫn luồng đang chạy song song)
+    if post_to_tiktok and is_video_already_published_in_db(video_id):
+        _log(f"🛡️ [Chặn trùng lặp] Video '{video_id}' đã được đăng thành công trước đó — hủy đăng trùng!")
+        return {
+            "video_id": video_id,
+            "tiktok_action": "SKIPPED_DUPLICATE",
+            "tiktok_status": "CHẶN TRÙNG: Video đã đăng trước đó",
+            "youtube_action": "SKIPPED",
+            "youtube_status": "SKIPPED",
+            "youtube_url": "",
+            "video_path": video_path,
+            "cleaned_downloads": {"deleted_count": 0, "freed_mb": 0.0},
+        }
+
+    acquired_in_flight = False
+    with _in_flight_guard:
+        if video_id in _in_flight_video_ids:
+            _log(f"🛡️ [Chặn trùng lặp] Video '{video_id}' đang được một tiến trình khác đăng rồi — bỏ qua!")
+            return {
+                "video_id": video_id,
+                "tiktok_action": "SKIPPED_DUPLICATE",
+                "tiktok_status": "CHẶN TRÙNG: Video đang được tiến trình khác đăng",
+                "youtube_action": "SKIPPED",
+                "youtube_status": "SKIPPED",
+                "youtube_url": "",
+                "video_path": video_path,
+                "cleaned_downloads": {"deleted_count": 0, "freed_mb": 0.0},
+            }
+        _in_flight_video_ids.add(video_id)
+        acquired_in_flight = True
+
+    try:
+        return _process_and_upload_local_video_locked(
+            video_path=video_path,
+            title=title,
+            description=description,
+            hashtags=hashtags,
+            profile_data=profile_data,
+            vpn_region=vpn_region,
+            post_to_tiktok=post_to_tiktok,
+            post_to_youtube=post_to_youtube,
+            apply_4k_upscale=apply_4k_upscale,
+            channel_id=channel_id,
+            account_id=account_id,
+            source_handle=source_handle,
+            tiktok_user=tiktok_user,
+            source_channel_url=source_channel_url,
+            video_id=video_id,
+            log_callback=log_callback,
+            crop_mode=crop_mode,
+            series_name=series_name,
+            episode_num=episode_num,
+            preserve_original_caption=preserve_original_caption,
+            edit_mode=edit_mode,
+            extra_cleanup_paths=extra_cleanup_paths,
+        )
+    finally:
+        if acquired_in_flight:
+            with _in_flight_guard:
+                _in_flight_video_ids.discard(video_id)
+
+
+def _process_and_upload_local_video_locked(
+    video_path: str,
+    title: str,
+    description: str,
+    hashtags: str | list[str],
+    profile_data: dict,
+    vpn_region: str = "VN",
+    post_to_tiktok: bool = True,
+    post_to_youtube: bool = True,
+    apply_4k_upscale: bool = True,
+    channel_id: int = 0,
+    account_id: str = "",
+    source_handle: str = "",
+    tiktok_user: str = "",
+    source_channel_url: str = "",
+    video_id: str = None,
+    log_callback = None,
+    crop_mode: str = "blur_9_16",
+    series_name: str = "",
+    episode_num: int = 0,
+    preserve_original_caption: bool = False,
+    edit_mode: str = "ssma_standard",
+    extra_cleanup_paths: list[str] | None = None
+) -> dict:
+    def _log(msg: str):
+        print(f"[Upload Pipeline]: {msg}")
+        if log_callback:
+            try:
+                log_callback(msg)
+            except Exception:
+                pass
+
     clean_title = (title or "").strip().replace("\n", " ")
     clean_desc = (description or "").strip()
 
@@ -1915,8 +2528,9 @@ def process_and_upload_local_video(
     else:
         tags_str = (hashtags or "").strip()
 
-    # Nếu thiếu tiêu đề hoặc mô tả gốc -> tự động gọi AI viết bù phần thiếu
-    if not clean_title or not clean_desc:
+    # Chỉ gọi AI viết bù khi thực sự thiếu tiêu đề (hoặc thiếu mô tả khi không ở chế độ giữ nguyên gốc YouTube)
+    need_ai_fill = (not clean_title) or (not clean_desc and not preserve_original_caption)
+    if need_ai_fill:
         _log("🤖 Phát hiện thiếu tiêu đề hoặc mô tả -> tự động gọi AI viết bù phần còn thiếu...")
         auto_meta = build_caption_metadata(
             original_title=clean_title,
@@ -1934,16 +2548,23 @@ def process_and_upload_local_video(
     dl_dir = os.path.join(BASE_DIR, "downloads")
     os.makedirs(dl_dir, exist_ok=True)
 
-    # 1. Xử lý Video (FFmpeg Upscale 4K hoặc đo thông số gốc)
-    if apply_4k_upscale:
-        _log("🎬 Kích hoạt bộ lọc FFmpeg: Upscale 4K (2160x3840), đổi mã băm khung hình và tối ưu màu sắc...")
+    # 1. Xử lý Video (Auto-Edit SSMATool FFmpeg hoặc dùng trực tiếp video gốc)
+    if apply_4k_upscale and (edit_mode != "none" or crop_mode != "original"):
+        _log(f"🎬 Kích hoạt Auto-Edit SSMATool [{edit_mode}] | Khung hình [{crop_mode}]...")
         clean_vname = "".join(c if (c.isalnum() or c in " -_()[]") else "" for c in clean_title).strip()[:50] or video_id
-        rendered_4k_path = os.path.join(dl_dir, f"{clean_vname}_{video_id[:6]}_4k.mp4")
-        stats = edit_and_upscale_4k(video_path, rendered_4k_path)
-        ready_video_path = rendered_4k_path
-        quality_str = stats.get("resolution_str", "4K Ultra HD")
+        rendered_4k_path = os.path.join(dl_dir, f"{clean_vname}_{video_id[:6]}_edit.mp4")
+        stats = edit_and_upscale_4k(
+            video_path,
+            rendered_4k_path,
+            crop_mode=crop_mode,
+            fake_mobile_camera=True,
+            edit_mode=edit_mode,
+            log_callback=_log
+        )
+        ready_video_path = stats.get("file_path", rendered_4k_path)
+        quality_str = stats.get("resolution_str", "Full HD")
         duration = stats.get("duration", 59.0)
-        _log(f"✅ Hoàn tất render FFmpeg: {quality_str} ({duration}s)")
+        _log(f"✅ Hoàn tất Auto-Edit FFmpeg: {quality_str} ({duration}s)")
     else:
         _log("📁 Sử dụng trực tiếp file video gốc (Bỏ qua upscale 4K)...")
         ready_video_path = video_path
@@ -1988,24 +2609,37 @@ def process_and_upload_local_video(
 
     yt_description = f"{clean_desc}\n\n{tags_str}".strip() if clean_desc else tags_str
 
-    # 2. Đăng lên TikTok Studio
+    # 2. Đăng lên TikTok Studio (tự động thử lại tối đa 2 lần ngay tại chỗ với đúng file video & caption này nếu bị FAILED)
     tt_action = "SKIPPED"
     tt_check_status = "BỎ QUA (Không chọn TikTok)"
+    tt_video_url = ""
     if post_to_tiktok:
-        _log(f"🎵 [TikTok Studio]: Khởi động Camoufox Profile [{profile_name}]...")
-        tt_res = upload_to_tiktok_with_fallback(
-            video_4k_path=ready_video_path,
-            caption=tiktok_caption,
-            profile_dir=profile_dir,
-            proxy_server=proxy_server,
-            os_type=os_type,
-            screen=screen,
-            locale=locale,
-            log_callback=log_callback
-        )
-        tt_action = tt_res.get("action", "FAILED")
-        tt_check_status = tt_res.get("check_status", "LỖI")
-        tt_video_url = tt_res.get("video_url", "")
+        max_inline_attempts = 3  # 1 lần chính + tối đa 2 lần tự đăng lại tức thì
+        for attempt_idx in range(1, max_inline_attempts + 1):
+            if attempt_idx == 1:
+                _log(f"🎵 [TikTok Studio]: Khởi động Camoufox Profile [{profile_name}]...")
+            else:
+                _log(f"🔁 [Auto-Retry {attempt_idx - 1}/{max_inline_attempts - 1}]: Đăng lỗi ở lần trước -> Chờ 10s rồi tự đăng lại ĐÚNG video '{clean_title}'...")
+                time.sleep(10)
+
+            tt_res = upload_to_tiktok_with_fallback(
+                video_4k_path=ready_video_path,
+                caption=tiktok_caption,
+                profile_dir=profile_dir,
+                proxy_server=proxy_server,
+                os_type=os_type,
+                screen=screen,
+                locale=locale,
+                log_callback=log_callback
+            )
+            tt_action = tt_res.get("action", "FAILED")
+            tt_check_status = tt_res.get("check_status", "LỖI")
+            tt_video_url = tt_res.get("video_url", "")
+            if tt_action in ("PUBLISHED", "DRAFTED"):
+                if attempt_idx > 1:
+                    _log(f"🎉 [Auto-Retry thành công ở lần thử #{attempt_idx}] Video '{clean_title}' đã đạt trạng thái {tt_action}!")
+                break
+            _log(f"⚠️ Lần thử #{attempt_idx}/{max_inline_attempts} thất bại ({tt_check_status}).")
 
     # 3. Đăng lên YouTube Shorts
     yt_action = "SKIPPED"
@@ -2098,6 +2732,19 @@ def process_and_upload_local_video(
     except Exception as e:
         _log(f"⚠️ Không thể gửi Telegram: {e}")
 
+    # 6. Tự động dọn file tạm trong downloads/ nếu đăng TikTok thành công và tùy chọn đang bật
+    cleaned_info = {"deleted_count": 0, "freed_mb": 0.0}
+    try:
+        cfg_cleanup = load_config()
+        should_auto_delete = bool(cfg_cleanup.get("auto_delete_downloads", True))
+        if tt_action == "PUBLISHED" and should_auto_delete:
+            cleanup_targets = [ready_video_path]
+            if extra_cleanup_paths:
+                cleanup_targets.extend(extra_cleanup_paths)
+            cleaned_info = cleanup_downloaded_video_files(cleanup_targets, log_callback=_log)
+    except Exception as e_cl:
+        _log(f"⚠️ Lỗi khi tự động dọn file tạm: {e_cl}")
+
     return {
         "video_id": video_id,
         "tiktok_action": tt_action,
@@ -2105,12 +2752,81 @@ def process_and_upload_local_video(
         "youtube_action": yt_action,
         "youtube_status": yt_status,
         "youtube_url": yt_video_url,
-        "video_path": ready_video_path
+        "video_path": ready_video_path,
+        "cleaned_downloads": cleaned_info,
     }
 
 # ================= 8. BACKGROUND AUTO SCANNER & COMPENSATION =================
 _scanner_running = False
 _scanner_thread = None
+_channel_run_locks: dict[int, threading.Lock] = {}
+_channel_run_locks_guard = threading.Lock()
+_auto_post_slot_cond = threading.Condition()
+_active_auto_post_slots = 0
+_queued_auto_post_slots = 0
+
+
+def get_max_concurrent_auto_posts() -> int:
+    """Số luồng profile đăng bài tự động tối đa chạy cùng lúc (mặc định: 2)."""
+    try:
+        val = int(load_config().get("max_concurrent_auto_posts", 2))
+    except Exception:
+        val = 2
+    return max(1, min(8, val))
+
+
+def notify_auto_post_concurrency_changed():
+    """Đánh thức các luồng đang chờ slot nếu người dùng đổi giới hạn luồng trong Cài đặt."""
+    with _auto_post_slot_cond:
+        _auto_post_slot_cond.notify_all()
+
+
+def get_auto_post_concurrency_status() -> dict:
+    with _auto_post_slot_cond:
+        return {
+            "active_count": _active_auto_post_slots,
+            "queued_count": _queued_auto_post_slots,
+            "max_concurrent": get_max_concurrent_auto_posts(),
+        }
+
+
+def _acquire_auto_post_slot(label: str = "", log_callback=None):
+    """Giữ đúng tối đa `max_concurrent_auto_posts` (mặc định 2) profile đăng bài cùng lúc trên toàn hệ thống."""
+    global _active_auto_post_slots, _queued_auto_post_slots
+    notified_wait = False
+    with _auto_post_slot_cond:
+        _queued_auto_post_slots += 1
+        try:
+            while _active_auto_post_slots >= get_max_concurrent_auto_posts():
+                if not notified_wait:
+                    notified_wait = True
+                    limit = get_max_concurrent_auto_posts()
+                    msg = f"⏳ [Hàng đợi {limit} luồng] {label} đang chờ lượt (đang chạy {_active_auto_post_slots}/{limit} profile)..."
+                    print(msg)
+                    if log_callback:
+                        try:
+                            log_callback(msg)
+                        except Exception:
+                            pass
+                _auto_post_slot_cond.wait(timeout=1.0)
+            _active_auto_post_slots += 1
+        finally:
+            _queued_auto_post_slots = max(0, _queued_auto_post_slots - 1)
+
+
+def _release_auto_post_slot():
+    global _active_auto_post_slots
+    with _auto_post_slot_cond:
+        _active_auto_post_slots = max(0, _active_auto_post_slots - 1)
+        _auto_post_slot_cond.notify_all()
+
+
+def _get_channel_run_lock(channel_id: int) -> threading.Lock:
+    with _channel_run_locks_guard:
+        if channel_id not in _channel_run_locks:
+            _channel_run_locks[channel_id] = threading.Lock()
+        return _channel_run_locks[channel_id]
+
 
 def is_scanner_running() -> bool:
     global _scanner_running
@@ -2120,7 +2836,35 @@ def run_single_channel_download_and_post(channel_id: int, specific_video_url: st
     """
     Tự động quét tải 1 video từ kênh YouTube Shorts nguồn (theo thứ tự cũ nhất hoặc chỉ định),
     xử lý upscale 4K/kiểm tra ≤ 59s, tạo caption/hashtag, và đăng tải sang TikTok.
+    - Khóa độc quyền theo từng kênh để tránh 2 tiến trình ghi đè cùng 1 kênh.
+    - Giới hạn toàn cục chỉ cho tối đa `max_concurrent_auto_posts` (mặc định 2) profile chạy đăng bài cùng lúc.
     """
+    ch_lock = _get_channel_run_lock(int(channel_id))
+    if not ch_lock.acquire(blocking=False):
+        msg = f"Kênh #{channel_id} đang bận tải/render/đăng video ở một tiến trình khác, bỏ qua lượt trùng lặp!"
+        print(f"[Run Channel #{channel_id}]: ⏳ {msg}")
+        if log_callback:
+            try:
+                log_callback(f"⏳ {msg}")
+            except Exception:
+                pass
+        return {"success": False, "error": msg}
+
+    try:
+        _acquire_auto_post_slot(f"Kênh #{channel_id}", log_callback=log_callback)
+        try:
+            return _run_single_channel_download_and_post_unlocked(
+                channel_id=channel_id,
+                specific_video_url=specific_video_url,
+                log_callback=log_callback,
+            )
+        finally:
+            _release_auto_post_slot()
+    finally:
+        ch_lock.release()
+
+
+def _run_single_channel_download_and_post_unlocked(channel_id: int, specific_video_url: str = None, log_callback=None) -> dict:
     def _log(msg):
         print(f"[Run Channel #{channel_id}]: {msg}")
         if log_callback:
@@ -2138,12 +2882,100 @@ def run_single_channel_download_and_post(channel_id: int, specific_video_url: st
     if not yt_url and not specific_video_url:
         return {"success": False, "error": "Kênh chưa cấu hình link YouTube Shorts"}
 
+    # BẮT BUỘC ƯU TIÊN ĐĂNG LẠI ĐÚNG VIDEO LỖI TRƯỚC ĐÓ:
+    # Nếu video gần nhất của kênh đang là FAILED, tuyệt đối không lấy video mới cho tới khi video lỗi này đăng thành công!
+    pending_failed = None if specific_video_url else get_pending_failed_video_for_channel(channel_id)
+    if pending_failed:
+        failed_vid = pending_failed.get("video_id", "")
+        failed_title = pending_failed.get("shorts_title", "") or failed_vid
+        failed_path = pending_failed.get("local_4k_path", "")
+        failed_src_url = pending_failed.get("yt_source_url", "") or (
+            f"https://www.youtube.com/shorts/{failed_vid}" if failed_vid and not failed_vid.startswith("local_") else ""
+        )
+        attempt_no = int(pending_failed.get("retry_count") or 0) + 1
+        _log(
+            f"🔁 [Bắt buộc đăng lại video lỗi] Kênh #{channel_id} có video chưa đăng được: "
+            f"'{failed_title}' (ID: {failed_vid}, lần thử #{attempt_no}). Sẽ đăng lại đúng video này trước khi chuyển sang video mới!"
+        )
+
+        # Kiểm tra xem file đã edit trước đó còn nguyên vẹn trong downloads/ hay không để tái sử dụng ngay
+        can_reuse_file = False
+        if failed_path and os.path.exists(failed_path) and os.path.getsize(failed_path) > 4096:
+            try:
+                m_chk = probe_video_metrics(failed_path)
+                if int(m_chk.get("width") or 0) > 0 and float(m_chk.get("duration") or 0) > 0.3:
+                    can_reuse_file = True
+            except Exception:
+                can_reuse_file = False
+
+        if can_reuse_file:
+            _log(f"♻️ Tái sử dụng ngay file đã Auto-Edit sẵn: {os.path.basename(failed_path)} (bỏ qua bước tải & render lại)...")
+            prof_prefs = _lookup_profile_display_prefs(ch.get("profile_dir", ""))
+            profile_data = {
+                "name": ch.get("profile_name", "AutoProfile"),
+                "path": ch.get("profile_dir", ""),
+                "proxy": ch.get("proxy_server", ""),
+                "os": prof_prefs.get("os") or "windows",
+                "screen": prof_prefs.get("screen") or "1920x1080",
+                "locale": prof_prefs.get("locale") or "en-US"
+            }
+            dl_dir = os.path.join(BASE_DIR, "downloads")
+            raw_guess = os.path.join(dl_dir, f"{failed_vid}_raw.mp4") if failed_vid else ""
+            saved_caption = (pending_failed.get("caption") or "").strip()
+            # Tách caption gốc thành title + desc để preserve_original_caption giữ nguyên văn
+            cap_lines = [ln for ln in saved_caption.split("\n\n") if ln.strip()] if saved_caption else []
+            re_title = cap_lines[0] if cap_lines else failed_title
+            re_desc = "\n\n".join(cap_lines[1:]) if len(cap_lines) > 1 else ""
+
+            res = process_and_upload_local_video(
+                video_path=failed_path,
+                title=re_title,
+                description=re_desc,
+                hashtags="",
+                profile_data=profile_data,
+                vpn_region=ch.get("vpn_region", "VN"),
+                post_to_tiktok=bool(ch.get("post_to_tiktok", 1)),
+                post_to_youtube=bool(ch.get("post_to_youtube", 1)),
+                apply_4k_upscale=False,
+                channel_id=ch["id"],
+                account_id=ch.get("account_id", ""),
+                source_handle=ch.get("source_handle", ""),
+                tiktok_user=ch.get("tiktok_user", ""),
+                source_channel_url=failed_src_url or yt_url,
+                video_id=failed_vid,
+                log_callback=log_callback,
+                crop_mode=pending_failed.get("crop_mode") or ch.get("crop_mode", "blur_9_16"),
+                series_name=pending_failed.get("series_name") or ch.get("series_name", ""),
+                episode_num=int(pending_failed.get("episode_num") or 0),
+                preserve_original_caption=True,
+                extra_cleanup_paths=[raw_guess, failed_path] if raw_guess else [failed_path],
+            )
+            ok_now = res.get("tiktok_action") in ("PUBLISHED", "DRAFTED")
+            return {
+                "success": ok_now,
+                "details": res,
+                "retried_video_id": failed_vid,
+                "error": "" if ok_now else res.get("tiktok_status", "Đăng lại thất bại"),
+            }
+        elif failed_src_url:
+            _log(f"📥 File cũ không còn hoặc bị lỗi -> Tải & render lại đúng video YouTube gốc: {failed_src_url}")
+            specific_video_url = failed_src_url
+
     if specific_video_url:
+        sp_vid = _extract_yt_video_id_from_url(specific_video_url)
+        if sp_vid and is_video_already_published_in_db(sp_vid):
+            msg = f"Video YouTube '{sp_vid}' đã được đăng thành công trước đó — hệ thống chặn đăng trùng!"
+            _log(f"🛡️ {msg}")
+            return {"success": False, "error": msg, "duplicate_blocked": True}
         _log(f"🎯 Kích hoạt xử lý VIDEO CHỈ ĐỊNH: {specific_video_url}...")
         item = fetch_specific_video(specific_video_url, log_callback=_log)
         if not item:
             _log(f"❌ Không thể tải hoặc xử lý video chỉ định: {specific_video_url}")
             return {"success": False, "error": f"Không thể tải video chỉ định: {specific_video_url}"}
+        if item.get("video_id") and is_video_already_published_in_db(item["video_id"]):
+            msg = f"Video '{item['video_id']}' đã được đăng thành công trước đó — chặn đăng trùng!"
+            _log(f"🛡️ {msg}")
+            return {"success": False, "error": msg, "duplicate_blocked": True}
     else:
         order_mode = (ch.get("order_mode") or "newest_first").lower()
         mode_label = "Từ cũ nhất" if order_mode == "oldest_first" else "Từ mới nhất"
@@ -2154,21 +2986,26 @@ def run_single_channel_download_and_post(channel_id: int, specific_video_url: st
             return {"success": False, "error": "Không có video mới phù hợp"}
 
     crop_mode = ch.get("crop_mode", "blur_9_16") or "blur_9_16"
-    _log(f"✨ Phát hiện video Shorts: '{item['title']}' ({item.get('quality_str', 'HD')}). Chế độ cắt: {crop_mode}. Tiến hành render lách bản quyền...")
+    edit_mode = (ch.get("edit_mode") or "ssma_standard").lower()
+    _log(f"✨ Phát hiện video: '{item['title']}' ({item.get('quality_str', 'HD')}). Auto-Edit: [{edit_mode}] | Khung: [{crop_mode}]...")
     dl_dir = os.path.join(BASE_DIR, "downloads")
     os.makedirs(dl_dir, exist_ok=True)
     raw_vtitle = item.get("title", "") or item.get("video_id", "shorts")
     clean_vtitle = "".join(c if (c.isalnum() or c in " -_()[]") else "" for c in raw_vtitle).strip()
     clean_vtitle = clean_vtitle[:50].strip() or item["video_id"]
     out_remix = os.path.join(dl_dir, f"{clean_vtitle}_{item['video_id'][:6]}.mp4")
-    stats = edit_and_upscale_4k(
-        item["raw_path"], 
-        out_remix, 
-        log_callback=_log,
-        crop_mode=crop_mode,
-        fake_mobile_camera=True
-    )
-    final_video_path = stats.get("file_path", out_remix)
+    if edit_mode == "none" and crop_mode == "original":
+        final_video_path = item["raw_path"]
+    else:
+        stats = edit_and_upscale_4k(
+            item["raw_path"],
+            out_remix,
+            log_callback=_log,
+            crop_mode=crop_mode,
+            fake_mobile_camera=True,
+            edit_mode=edit_mode
+        )
+        final_video_path = stats.get("file_path", out_remix)
 
     # Xử lý chuỗi Series / Tập nếu kênh có thiết lập series_name
     series_name = (ch.get("series_name") or "").strip()
@@ -2181,16 +3018,17 @@ def run_single_channel_download_and_post(channel_id: int, specific_video_url: st
         except Exception as e:
             _log(f"⚠️ Không thể gán tập series: {e}")
 
-    # Sinh caption & hashtag theo chế độ kênh (Giữ gốc / AI viết lại, tự dùng AI nếu thiếu tiêu đề hoặc mô tả gốc)
+    # Sinh caption & hashtag theo chế độ kênh (Giữ nguyên gốc YTB / AI viết lại)
     vpn_region = ch.get("vpn_region", "VN")
-    title_mode = (ch.get("title_mode") or "ai_rewrite").lower()
-    _log(f"📝 Chế độ tiêu đề: {'Giữ tiêu đề/mô tả gốc (AI bù nếu thiếu)' if title_mode == 'keep_original' else 'AI viết lại theo vùng SEO'} ({vpn_region})")
+    title_mode = (ch.get("title_mode") or "keep_original").lower()
+    _log(f"📝 Chế độ tiêu đề: {'Giữ nguyên tiêu đề & hashtag gốc YouTube (AI bù nếu thiếu)' if title_mode == 'keep_original' else 'AI viết lại theo vùng SEO'} ({vpn_region})")
     seo_meta = build_caption_metadata(
         item.get("title", ""),
         target_region=vpn_region,
         niche_hint=ch.get("niche", ""),
         title_mode=title_mode,
         original_description=item.get("description", ""),
+        youtube_tags=item.get("tags", []),
     )
     title = seo_meta.get("title", item.get("title", ""))
     desc = seo_meta.get("description", "")
@@ -2199,18 +3037,19 @@ def run_single_channel_download_and_post(channel_id: int, specific_video_url: st
     if series_name and episode_num > 0:
         try:
             from series_manager import build_series_caption
-            tags_str = " ".join([t.lower() if t.startswith("#") else f"#{t.lower()}" for t in tags])
-            title = build_series_caption(title, series_name, episode_num, tags_str)
+            # Không truyền tags vào title để tránh lặp đôi vì process_and_upload_local_video sẽ gắn hashtags riêng
+            title = build_series_caption(title, series_name, episode_num, "")
         except Exception as e:
             _log(f"⚠️ Lỗi định dạng series caption: {e}")
 
+    prof_prefs = _lookup_profile_display_prefs(ch.get("profile_dir", ""))
     profile_data = {
         "name": ch.get("profile_name", "AutoProfile"),
         "path": ch.get("profile_dir", ""),
         "proxy": ch.get("proxy_server", ""),
-        "os": "windows",
-        "screen": "1920x1080",
-        "locale": ""
+        "os": prof_prefs.get("os") or "windows",
+        "screen": prof_prefs.get("screen") or "1920x1080",
+        "locale": prof_prefs.get("locale") or "en-US"
     }
 
     res = process_and_upload_local_video(
@@ -2232,18 +3071,93 @@ def run_single_channel_download_and_post(channel_id: int, specific_video_url: st
         log_callback=log_callback,
         crop_mode=crop_mode,
         series_name=series_name,
-        episode_num=episode_num
+        episode_num=episode_num,
+        preserve_original_caption=(title_mode == "keep_original"),
+        extra_cleanup_paths=[item.get("raw_path", ""), final_video_path]
     )
-    return {"success": True, "details": res}
+    ok_pub = res.get("tiktok_action") in ("PUBLISHED", "DRAFTED") or not bool(ch.get("post_to_tiktok", 1))
+    return {
+        "success": ok_pub,
+        "details": res,
+        "error": "" if ok_pub else res.get("tiktok_status", "Đăng TikTok thất bại"),
+    }
 
-def execute_compensation(mode: str = "bu1", log_callback=None):
+
+def retry_failed_video_record(video_id: str, log_callback=None) -> dict:
+    """Đăng lại thủ công đúng 1 bản ghi video bị FAILED trong lịch sử bài đăng (chặn tuyệt đối nếu đã PUBLISHED)."""
+    rec = get_video_record(video_id)
+    if not rec:
+        return {"success": False, "error": "Không tìm thấy bản ghi video trong lịch sử"}
+    if (rec.get("status") or "").upper() in ("PUBLISHED", "DRAFTED") or is_video_already_published_in_db(video_id):
+        return {"success": False, "error": "Video này đã được đăng thành công trước đó — chặn đăng trùng!"}
+
+    ch_id = int(rec.get("channel_id") or 0)
+    if ch_id > 0 and get_channel_by_id(ch_id):
+        # Đảm bảo bản ghi này đang ở trạng thái FAILED và chạy đúng qua luồng kênh
+        src_url = rec.get("yt_source_url", "") or (
+            f"https://www.youtube.com/shorts/{video_id}" if video_id and not video_id.startswith("local_") else ""
+        )
+        # Nếu đây đúng là pending_failed gần nhất của kênh thì gọi trực tiếp để tận dụng tái sử dụng file sẵn có
+        pend = get_pending_failed_video_for_channel(ch_id)
+        if pend and pend.get("video_id") == video_id:
+            return run_single_channel_download_and_post(ch_id, log_callback=log_callback)
+        if src_url:
+            return run_single_channel_download_and_post(ch_id, specific_video_url=src_url, log_callback=log_callback)
+
+    # Fallback cho video cục bộ (không gắn channel_id)
+    vpath = rec.get("local_4k_path", "")
+    if not vpath or not os.path.exists(vpath):
+        return {"success": False, "error": "File video gốc không còn trên máy để đăng lại"}
+
+    prof_prefs = _lookup_profile_display_prefs(rec.get("profile_dir", ""))
+    profile_data = {
+        "name": rec.get("profile_name", "Profile"),
+        "path": rec.get("profile_dir", ""),
+        "proxy": rec.get("proxy_server", ""),
+        "os": prof_prefs.get("os") or "windows",
+        "screen": prof_prefs.get("screen") or "1920x1080",
+        "locale": prof_prefs.get("locale") or "en-US",
+    }
+    saved_caption = (rec.get("caption") or "").strip()
+    cap_lines = [ln for ln in saved_caption.split("\n\n") if ln.strip()] if saved_caption else []
+    re_title = cap_lines[0] if cap_lines else (rec.get("shorts_title") or video_id)
+    re_desc = "\n\n".join(cap_lines[1:]) if len(cap_lines) > 1 else ""
+    res = process_and_upload_local_video(
+        video_path=vpath,
+        title=re_title,
+        description=re_desc,
+        hashtags="",
+        profile_data=profile_data,
+        vpn_region=rec.get("vpn_region") or "VN",
+        post_to_tiktok=True,
+        post_to_youtube=(rec.get("yt_status") == "FAILED"),
+        apply_4k_upscale=False,
+        channel_id=ch_id,
+        account_id=rec.get("account_id", ""),
+        source_handle=rec.get("source_handle", ""),
+        tiktok_user=rec.get("tiktok_user", ""),
+        source_channel_url=rec.get("yt_source_url", ""),
+        video_id=video_id,
+        log_callback=log_callback,
+        crop_mode=rec.get("crop_mode") or "original",
+        series_name=rec.get("series_name") or "",
+        episode_num=int(rec.get("episode_num") or 0),
+        preserve_original_caption=True,
+        extra_cleanup_paths=[vpath],
+    )
+    ok_pub = res.get("tiktok_action") in ("PUBLISHED", "DRAFTED")
+    return {"success": ok_pub, "details": res, "error": "" if ok_pub else res.get("tiktok_status", "Đăng lại thất bại")}
+
+def execute_compensation(mode: str = "bu1", log_callback=None, channel_id: int | None = None, on_post_complete=None, before_channel_post=None):
     """
-    Thực thi duyệt đăng bù:
+    Thực thi duyệt đăng bù theo từng lô song song tối đa `max_concurrent_auto_posts` (mặc định 2) profile cùng lúc,
+    xong 2 profile lại chuyển sang 2 profile tiếp theo:
     - mode == 'bu1': Đăng bù 1 video cho mỗi kênh đang thiếu
-    - mode == 'bu_all': Đăng bù đủ số lượng còn thiếu cho tất cả các kênh
-    Chạy trong một luồng nền để không chặn giao diện và Telegram bot.
+    - mode == 'bu_all': Đăng bù đủ số lượng còn thiếu cho tất cả các kênh (hoặc 1 kênh chỉ định nếu truyền channel_id)
     """
     def _worker():
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         def _log(msg):
             print(f"[Đăng Bù]: {msg}")
             if log_callback:
@@ -2254,16 +3168,29 @@ def execute_compensation(mode: str = "bu1", log_callback=None):
 
         summary = get_all_channels_kpi_summary()
         incomplete = summary.get("incomplete", [])
+        if channel_id is not None:
+            incomplete = [c for c in incomplete if int(c["id"]) == int(channel_id)]
         if not incomplete:
-            _log("✅ Tất cả các kênh đã đạt đủ chỉ tiêu, không cần đăng bù.")
+            _log("✅ Kênh đã đạt đủ chỉ tiêu hôm nay, không cần đăng bù.")
             return
 
-        _log(f"🚀 Bắt đầu chạy tiến trình đăng bù (Chế độ: {mode}) cho {len(incomplete)} kênh...")
-        for ch in incomplete:
+        batch_size = get_max_concurrent_auto_posts()
+        total_batches = (len(incomplete) + batch_size - 1) // batch_size
+        _log(
+            f"🚀 Bắt đầu chạy tiến trình đăng bù (Chế độ: {mode}) cho {len(incomplete)} kênh "
+            f"— chạy từng lô {batch_size} luồng profile cùng lúc ({total_batches} lô)..."
+        )
+
+        def _compensate_one_channel(ch: dict):
             ch_id = ch["id"]
-            missing_count = ch.get("missing", 1)
+            missing_count = max(1, int(ch.get("missing", 1) or 1))
             runs = 1 if mode == "bu1" else missing_count
             _log(f"👉 Kênh '{ch.get('source_handle')}' ({ch.get('account_id')}): Cần đăng bù {runs} video...")
+            if before_channel_post:
+                try:
+                    before_channel_post(ch_id)
+                except Exception:
+                    pass
             for step in range(runs):
                 _log(f"--- Đang thực hiện video bù #{step + 1}/{runs} cho kênh #{ch_id} ---")
                 try:
@@ -2272,7 +3199,30 @@ def execute_compensation(mode: str = "bu1", log_callback=None):
                         _log(f"⚠️ Video bù #{step + 1} không thành công: {res.get('error')}")
                 except Exception as e:
                     _log(f"❌ Lỗi khi đăng bù kênh #{ch_id}: {e}")
-                time.sleep(5)
+                if on_post_complete:
+                    try:
+                        on_post_complete()
+                    except Exception:
+                        pass
+                if step < runs - 1:
+                    time.sleep(5)
+
+        for b_idx in range(0, len(incomplete), batch_size):
+            batch = incomplete[b_idx:b_idx + batch_size]
+            batch_no = (b_idx // batch_size) + 1
+            names = ", ".join(c.get("profile_name") or c.get("source_handle") or f"#{c['id']}" for c in batch)
+            _log(f"⚡ [Đăng Bù — Lô {batch_no}/{total_batches}] Chạy song song {len(batch)} profile: {names}")
+            if len(batch) == 1:
+                _compensate_one_channel(batch[0])
+            else:
+                with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                    futs = [pool.submit(_compensate_one_channel, ch) for ch in batch]
+                    for fut in as_completed(futs):
+                        try:
+                            fut.result()
+                        except Exception as e:
+                            _log(f"❌ Lỗi luồng đăng bù: {e}")
+
         _log("🎉 Hoàn tất quy trình đăng bù chỉ tiêu!")
 
     t = threading.Thread(target=_worker, daemon=True)
@@ -2407,9 +3357,11 @@ def is_channel_due_for_post(channel_id: int, daily_target: int = 2) -> tuple[boo
         return False, f"Đã đạt chỉ tiêu ngày hôm nay ({posted_today}/{daily_target} video)"
 
     cfg = load_config()
+    ch_row = get_channel_by_id(channel_id)
+    ch_jitter = bool(ch_row.get("jitter_enabled", 1)) if ch_row else True
     morning_time_str = str(cfg.get("schedule_morning_time", "07:15")).strip() or "07:15"
     evening_time_str = str(cfg.get("schedule_evening_time", "19:45")).strip() or "19:45"
-    enable_jitter = cfg.get("enable_schedule_jitter", True)
+    enable_jitter = bool(cfg.get("enable_schedule_jitter", True)) and ch_jitter
     jitter_mins = int(cfg.get("schedule_jitter_minutes", 10))
 
     if enable_jitter:
@@ -2450,13 +3402,15 @@ def is_channel_due_for_post(channel_id: int, daily_target: int = 2) -> tuple[boo
                 return False, f"Chưa đủ giãn cách an toàn ({diff_hours:.1f}h < {min_interval_hours}h)"
         return True, f"Đủ điều kiện đăng Video #{posted_today + 1}"
 
-def start_auto_scanner(log_callback=None):
+def start_auto_scanner(log_callback=None, on_post_complete=None):
     global _scanner_running, _scanner_thread
     if _scanner_running:
         return
     _scanner_running = True
 
     def _loop():
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
         def _log(msg):
             print(f"[Auto Scanner]: {msg}")
             if log_callback:
@@ -2468,7 +3422,43 @@ def start_auto_scanner(log_callback=None):
         cfg = load_config()
         m_t = cfg.get("schedule_morning_time", "09:00")
         e_t = cfg.get("schedule_evening_time", "19:00")
-        _log(f"🚀 Khởi động dịch vụ tự động quét & đăng bài (Lịch trình: 1 Sáng [{m_t}] - 1 Tối [{e_t}])...")
+        max_w = get_max_concurrent_auto_posts()
+        _log(
+            f"🚀 Khởi động dịch vụ tự động quét & đăng bài "
+            f"(Lịch: 1 Sáng [{m_t}] - 1 Tối [{e_t}] · Tối đa {max_w} luồng profile cùng lúc)..."
+        )
+        channel_retry_after: dict[int, float] = {}
+        retry_map_lock = threading.Lock()
+
+        def _run_due_channel(ch: dict):
+            ch_id = ch["id"]
+            daily_target = ch.get("daily_target", 2) or 2
+            yt_url = ch.get("youtube_shorts_url", "")
+            try:
+                posted_count = get_channel_posted_count_today(ch_id)
+                slot_name = "Buổi Sáng" if posted_count == 0 else "Buổi Tối"
+                _log(
+                    f"⏰ Kích hoạt đăng video [{slot_name}] cho kênh '{ch.get('source_handle')}' "
+                    f"({ch.get('profile_name')}) ({posted_count + 1}/{daily_target})..."
+                )
+                run_res = run_single_channel_download_and_post(ch_id, log_callback=log_callback)
+                with retry_map_lock:
+                    if run_res and run_res.get("success"):
+                        channel_retry_after.pop(ch_id, None)
+                    else:
+                        # Nghỉ 3 phút trước khi tự động đăng lại đúng video lỗi này để tránh spam liên tục khi mạng/session gặp sự cố
+                        channel_retry_after[ch_id] = time.time() + 180.0
+                        _log(f"⏳ Kênh '{ch.get('source_handle')}' chưa đăng xong — sẽ tự động đăng lại đúng video này sau 3 phút.")
+                if on_post_complete:
+                    try:
+                        on_post_complete()
+                    except Exception:
+                        pass
+            except Exception as e:
+                with retry_map_lock:
+                    channel_retry_after[ch_id] = time.time() + 180.0
+                _log(f"❌ Lỗi khi đăng kênh {yt_url}: {e}")
+
         while _scanner_running:
             channels = get_all_channels()
             if not channels:
@@ -2478,30 +3468,50 @@ def start_auto_scanner(log_callback=None):
                     time.sleep(1)
                 continue
 
+            now_ts = time.time()
+            due_channels = []
             for ch in channels:
                 if not _scanner_running:
                     break
-
                 ch_status = (ch.get("status") or "ACTIVE").upper()
                 if ch_status == "PAUSED":
                     continue
-
+                ch_id = ch["id"]
+                with retry_map_lock:
+                    retry_until = channel_retry_after.get(ch_id, 0.0)
+                if now_ts < retry_until:
+                    continue
                 daily_target = ch.get("daily_target", 2) or 2
-                is_due, reason = is_channel_due_for_post(ch["id"], daily_target)
+                is_due, _reason = is_channel_due_for_post(ch_id, daily_target)
                 if not is_due:
                     continue
-
-                yt_url = ch.get("youtube_shorts_url", "")
-                if not yt_url:
+                if not ch.get("youtube_shorts_url", ""):
                     continue
+                due_channels.append(ch)
 
-                try:
-                    posted_count = get_channel_posted_count_today(ch["id"])
-                    slot_name = "Buổi Sáng" if posted_count == 0 else "Buổi Tối"
-                    _log(f"⏰ Kích hoạt đăng video [{slot_name}] cho kênh '{ch.get('source_handle')}' ({posted_count + 1}/{daily_target})...")
-                    run_single_channel_download_and_post(ch["id"], log_callback=log_callback)
-                except Exception as e:
-                    _log(f"❌ Lỗi khi đăng kênh {yt_url}: {e}")
+            if due_channels:
+                batch_size = get_max_concurrent_auto_posts()
+                total_batches = (len(due_channels) + batch_size - 1) // batch_size
+                for b_idx in range(0, len(due_channels), batch_size):
+                    if not _scanner_running:
+                        break
+                    batch = due_channels[b_idx:b_idx + batch_size]
+                    batch_no = (b_idx // batch_size) + 1
+                    names = ", ".join(c.get("profile_name") or c.get("source_handle") or f"#{c['id']}" for c in batch)
+                    _log(
+                        f"⚡ [Lô {batch_no}/{total_batches}] Chạy song song {len(batch)} luồng profile: {names} "
+                        f"(xong lô này sẽ chuyển tiếp {batch_size} profile kế tiếp)"
+                    )
+                    if len(batch) == 1:
+                        _run_due_channel(batch[0])
+                    else:
+                        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+                            futs = [pool.submit(_run_due_channel, ch) for ch in batch]
+                            for fut in as_completed(futs):
+                                try:
+                                    fut.result()
+                                except Exception as e:
+                                    _log(f"❌ Lỗi luồng quét tự động: {e}")
 
             # Quét kiểm tra mỗi 60s
             for _ in range(60):
@@ -2535,9 +3545,10 @@ def start_daily_scheduler(log_callback=None):
                 except Exception:
                     pass
 
-        _log("⏰ Bộ lập lịch KPI (22:01) & Kiểm định (22:03) đã sẵn sàng...")
+        _log("⏰ Bộ lập lịch KPI (22:01), Kiểm định (22:03) & Báo cáo Bot #2 đã sẵn sàng...")
         last_kpi_day = ""
         last_audit_day = ""
+        last_report2_day = ""
 
         while _scheduler_running:
             now = datetime.now()
@@ -2561,6 +3572,21 @@ def start_daily_scheduler(log_callback=None):
                     last_audit_day = today_str
                 except Exception as e:
                     _log(f"❌ Lỗi gửi báo cáo kiểm định 22:03: {e}")
+
+            # Bot Telegram #2: Tự động gửi Báo cáo Tổng thể ngày + Thống kê kênh & 5 video gần nhất
+            try:
+                cfg_r2 = load_config()
+                r2_enabled = bool(cfg_r2.get("report_auto_daily_enabled", True))
+                r2_time = str(cfg_r2.get("report_daily_time") or "22:30").strip()
+                r2_token = str(cfg_r2.get("report_telegram_bot_token") or "").strip()
+                if r2_enabled and r2_token and current_time_str == r2_time and last_report2_day != today_str:
+                    _log(f"📈 [{r2_time}] Bot Báo Cáo #2 tự động gửi Báo cáo Tổng thể ngày & Thống kê kênh...")
+                    from analytics_telegram_bot import send_daily_overview_report, send_channel_stats_report
+                    send_daily_overview_report(today_str)
+                    send_channel_stats_report()
+                    last_report2_day = today_str
+            except Exception as e:
+                _log(f"❌ Lỗi gửi báo cáo tự động Bot #2: {e}")
 
             time.sleep(20)
 

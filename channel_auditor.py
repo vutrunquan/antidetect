@@ -67,26 +67,58 @@ def build_10k_growth_strategy(res: Dict[str, Any], channel_name: str) -> str:
 
     return "\n\n".join(advice_items)
 
-def audit_channel_health(channel_data: Dict[str, Any], headless: bool = True, log_func=None) -> Dict[str, Any]:
+def _load_channel_row(channel_id: int) -> Optional[Dict[str, Any]]:
+    """Tải thông tin kênh từ SQLite theo ID."""
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM channels WHERE id = ?", (int(channel_id),)).fetchone()
+        conn.close()
+        return dict(row) if row else None
+    except Exception:
+        return None
+
+
+def audit_channel_health(
+    channel_data: Any,
+    headless: bool = True,
+    log_func=None,
+    log_callback=None
+) -> Dict[str, Any]:
     """
     Truy cập vào TikTok Studio của kênh bằng Camoufox,
     đọc danh sách video & lượt xem thực tế để đánh giá sức khỏe kênh.
+    Hỗ trợ truyền vào `channel_id` (int) hoặc dict cấu hình kênh.
     """
+    cb = log_callback or log_func
+
     def _log(msg: str):
-        if log_func:
-            try: log_func(msg)
+        if cb:
+            try: cb(msg)
             except Exception: pass
         print(f"[Channel Auditor] {msg}")
+
+    if isinstance(channel_data, (int, str)):
+        loaded = _load_channel_row(int(channel_data))
+        if not loaded:
+            err_msg = f"Không tìm thấy kênh #{channel_data} trong cơ sở dữ liệu."
+            _log(f"❌ {err_msg}")
+            return {"success": False, "error": err_msg, "health_score": 0, "health_status": "error"}
+        channel_data = loaded
+
+    if not isinstance(channel_data, dict):
+        return {"success": False, "error": "Dữ liệu kênh không hợp lệ.", "health_score": 0, "health_status": "error"}
 
     channel_id = channel_data.get("id", 0)
     channel_name = channel_data.get("tiktok_user") or channel_data.get("profile_name") or f"Kênh #{channel_id}"
     profile_dir = channel_data.get("profile_dir", "")
     proxy_server = channel_data.get("proxy_server", "")
-    os_type = channel_data.get("vpn_region", "windows")
+    os_type = channel_data.get("os", "windows") or "windows"
 
     _log(f"🩺 Bắt đầu khám sức khỏe cho kênh: {channel_name}...")
 
     result = {
+        "success": False,
         "channel_id": channel_id,
         "channel_name": channel_name,
         "videos_count": 0,
@@ -101,27 +133,34 @@ def audit_channel_health(channel_data: Dict[str, Any], headless: bool = True, lo
 
     if not profile_dir or not os.path.exists(profile_dir):
         _log(f"⚠️ Không tìm thấy thư mục profile: {profile_dir}")
+        result["error"] = f"Không tìm thấy thư mục profile: {profile_dir}"
         result["health_status"] = "unknown"
         result["health_score"] = 50
         result["strategy"] = "Vui lòng mở profile ít nhất 1 lần để đăng nhập TikTok."
         return result
 
-    # Cấu hình Camoufox an toàn
+    # Cấu hình Camoufox an toàn + hỗ trợ SOCKS5 bridge & tách instance độc lập
+    launch_env = dict(os.environ)
+    launch_env["MOZ_NO_REMOTE"] = "1"
     camoufox_kwargs = {
         "headless": headless,
-        "os": "windows" if os_type.lower() not in ["windows", "macos", "linux"] else os_type.lower(),
+        "os": "windows" if str(os_type).lower() not in ["windows", "macos", "linux"] else str(os_type).lower(),
         "persistent_context": True,
         "user_data_dir": profile_dir,
         "humanize": True,
         "disable_coop": True,
         "canvas_noise": False,
-        "i_know_what_im_doing": True
+        "i_know_what_im_doing": True,
+        "timeout": 120000,
+        "args": ["-new-instance"],
+        "env": launch_env,
     }
 
-    proxy_cfg = parse_proxy(proxy_server) if proxy_server else None
+    proxy_cfg, bridge = setup_camoufox_proxy(proxy_server) if proxy_server else (None, None)
     if proxy_cfg:
         camoufox_kwargs["proxy"] = proxy_cfg
         camoufox_kwargs["geoip"] = True
+    camoufox_kwargs.setdefault("locale", "en-US")
 
     try:
         _log("🛡️ Khởi chạy trình duyệt Camoufox để kiểm tra TikTok Studio...")
@@ -193,6 +232,7 @@ def audit_channel_health(channel_data: Dict[str, Any], headless: bool = True, lo
                 score = 85
 
             result.update({
+                "success": True,
                 "videos_count": v_count,
                 "avg_views": avg_v,
                 "zero_view_count": zero_views,
@@ -200,8 +240,9 @@ def audit_channel_health(channel_data: Dict[str, Any], headless: bool = True, lo
                 "health_status": status,
                 "health_score": score,
                 "recent_videos": parsed_vids[:10],
-                "strategy": build_10k_growth_strategy(result, channel_name)
             })
+            # Tính strategy SAU khi result đã được cập nhật chỉ số mới
+            result["strategy"] = build_10k_growth_strategy(result, channel_name)
 
             _log(f"✅ Khám sức khỏe hoàn tất: Điểm {score}/100 [{status.upper()}] - {zero_views} video 0-view.")
 
@@ -220,8 +261,16 @@ def audit_channel_health(channel_data: Dict[str, Any], headless: bool = True, lo
 
     except Exception as e:
         _log(f"❌ Lỗi trong quá trình khám sức khỏe kênh: {e}")
+        result["success"] = False
+        result["error"] = str(e)
         result["health_status"] = "error"
         result["health_score"] = 50
         result["strategy"] = f"Lỗi kết nối kiểm tra: {e}"
+    finally:
+        if bridge:
+            try:
+                bridge.stop()
+            except Exception:
+                pass
 
     return result
